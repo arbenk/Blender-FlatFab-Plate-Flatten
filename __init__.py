@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 1)
+ADDON_VERSION = (2, 1, 2)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2240,6 +2240,60 @@ class FLATFAB_OT_utilization(Operator):
 
 
 
+def _nest_profile(unit, scene, fixed, turn, height):
+    """Nominal, closed profiles in sheet-local millimetres."""
+    factor = bu_to_mm(scene,1)
+    profiles = []
+    for obj in unit["members"]:
+        if fixed:
+            x0,y0 = unit["bounds"][:2]
+            chains = [[(x-x0*factor,y-y0*factor) for x,y in c] for c in edge_chains_from_mesh(obj,scene)]
+        else:
+            chains = []
+            for loop in _boundary_loops([tuple(e.vertices) for e in obj.data.edges]):
+                points = [obj.data.vertices[i].co*factor for i in loop+[loop[0]]]
+                chains.append([(height-v.y,v.x) if turn else (v.x,v.y) for v in points])
+        profiles.append((obj.name,chains))
+    return profiles
+
+
+def _shift_profiles(profiles,x,y):
+    return [(name,[[(a+x,b+y) for a,b in chain] for chain in chains]) for name,chains in profiles]
+
+
+def _nested_fit(profiles, nearby, gap):
+    # A crossing can have widely separated vertices. Check topology as well
+    # as the minimum vertex-to-segment distance in both directions.
+    for prior in nearby:
+        for first,second in ((profiles,prior),(prior,profiles)):
+            for _,chains in first:
+                for chain in chains:
+                    for pt in chain[:-1]:
+                        for _,loops in second:
+                            for loop in loops:
+                                if any(_distance_point_segment2(pt,a,b) < gap-0.00001
+                                       for a,b in zip(loop,loop[1:])):
+                                    return False
+        try:
+            _validate_outlines(profiles+prior)
+        except RuntimeError:
+            return False
+    return True
+
+
+def _nest_axes(placed, axis, gap, limit):
+    values = set()
+    for profiles in placed:
+        for _,chains in profiles:
+            for chain in chains:
+                coords = sorted(set(round(point[axis],5) for point in chain))
+                if coords:
+                    values.update((coords[0]+gap,coords[-1]+gap))
+                    values.update(v+gap for v in coords[::max(1,len(coords)//10)])
+    return sorted(x for x in values if 0 <= x < limit)[:40]
+
+
+
 def _pack_many(scene, objects, preserve=False, initial=False):
     p = scene.flatfab_settings
     factor = bu_to_mm(scene, 1.0)
@@ -2267,24 +2321,31 @@ def _pack_many(scene, objects, preserve=False, initial=False):
         choices = [(width,height,False)]
         if p.allow_rotate_90 and not fixed:
             choices.append((height,width,True))
+        profiles = {t:_nest_profile(unit,scene,fixed,t,height) for _,_,t in choices} if p.contour_nesting else {}
         for index in range(len(pages)+1):
             if index == len(pages):
-                pages.append({"stock":key,"rects":[]})
+                pages.append({"stock":key,"rects":[],"placed":[]})
             page = pages[index]
             if page["stock"] != key:
                 continue
             rects = page["rects"]
             xs = {border} | {r[2]+gap for r in rects}
             ys = {border} | {r[3]+gap for r in rects}
+            if profiles:
+                xs.update(_nest_axes(page["placed"],0,gap,w))
+                ys.update(_nest_axes(page["placed"],1,gap,h))
             def candidates():
                 for y in sorted(ys):
                     for x in sorted(xs):
                         for a,b,turn in choices:
                             if x+a > w-border+0.0001 or y+b > h-border+0.0001:
                                 continue
-                            if all(x+a+gap <= l+1e-6 or y+b+gap <= bottom+1e-6 or
-                                   x >= right+gap-1e-6 or y >= top+gap-1e-6
-                                   for l,bottom,right,top in rects):
+                            conflicts = [i for i,(l,bottom,right,top) in enumerate(rects)
+                                         if x+a+gap > l+1e-6 and y+b+gap > bottom+1e-6
+                                         and x < right+gap-1e-6 and y < top+gap-1e-6]
+                            if not conflicts or (profiles and _nested_fit(
+                                    _shift_profiles(profiles[turn],x,y),
+                                    [page["placed"][i] for i in conflicts],gap)):
                                 yield x,y,a,b,turn
             placement = next(candidates(), None)
             if placement:
@@ -2292,6 +2353,8 @@ def _pack_many(scene, objects, preserve=False, initial=False):
         if placement is None:
             raise RuntimeError(f"{unit['name']} 单件或锁组放不下，请增大板材或缩小边距")
         x,y,a,b,turn = placement
+        if profiles:
+            page["placed"].append(_shift_profiles(profiles[turn],x,y))
         rects.append((x,y,x+a,y+b))
         x += index*_pitch(p)
         if fixed:
@@ -4061,6 +4124,8 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
     usage_report: StringProperty(options={"SKIP_SAVE"})
     show_usage: BoolProperty(name="上次统计",default=True)
+    contour_nesting: BoolProperty(name="利用凹口与内孔", default=False,
+                                 description="尝试按真实轮廓嵌套，复杂零件计算较慢，请复核切割顺序")
     multi_sheet: BoolProperty(name="多张分材排版", default=False,
                               description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
@@ -5377,6 +5442,8 @@ class FLATFAB_PT_main(Panel):
             if settings.use_sheet_size:
                 box.prop(settings,"multi_sheet")
                 row=box.row(align=True); row.prop(settings,"sheet_width_mm"); row.prop(settings,"sheet_height_mm")
+                if _multi(settings):
+                    box.prop(settings,"contour_nesting")
                 box.prop(settings,"sheet_margin_mm")
                 row = box.row(align=True)
                 row.operator("flatfab.utilization", text="统计利用率", icon="LINENUMBERS_ON")

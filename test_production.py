@@ -61,3 +61,18 @@ assert abs(sum(x['area'] for x in report.values())-9000)<.1
 assert '30.0%' in p.usage_report
 assert m._net_area({'chains':[[(0,0),(10,0),(10,10),(0,10),(0,0)],[(2,2),(4,2),(4,4),(2,4),(2,2)]]})==96
 print('AREA PASS')
+bpy.ops.object.select_all(action="DESELECT")
+mesh=bpy.data.meshes.new("L")
+mesh.from_pydata([(0,0,0),(80,0,0),(80,20,0),(20,20,0),(20,60,0),(0,60,0)],[],[list(range(6))])
+ell=bpy.data.objects.new("L",mesh)
+s.collection.objects.link(ell)
+ell.modifiers.new("板","SOLIDIFY").thickness=3
+small=plate("small",(45,25,3),(140,0,0))
+ell.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+assert len(pages())==2
+p.contour_nesting=True
+assert f.repack()=={'FINISHED'}
+assert len(pages())==1
+assert f.preflight()=={'FINISHED'}
+print('CONTOUR PASS')

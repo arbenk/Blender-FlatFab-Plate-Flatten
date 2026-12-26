@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.1.1**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.1.2**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -25,6 +25,10 @@
 ## 2.1.1 · 材料利用率
 
 按板材尺寸排版后点击「统计利用率」。按净轮廓面积除以整张面积统计，扣除孔洞，忽略切缝补偿。面板显示各张与整体上次统计，改变布局后请重新统计。
+
+## 2.1.2 · 不规则轮廓排版
+
+在多张分材模式下勾选「利用凹口与内孔」再重排。算法尝试让零件进入其他零件的空白区，按轮廓校验间距，保留材料分组。采用有限候选位置搜索，不保证最优。大批复杂曲线计算较慢，嵌入内孔的零件应先加工。
 
 ## 第一个项目 · 两块隔板和一块底板
 
