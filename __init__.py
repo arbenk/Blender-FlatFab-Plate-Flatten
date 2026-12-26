@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 2, 1)
+ADDON_VERSION = (2, 2, 2)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1251,6 +1251,27 @@ def _joint_epsilon(scene):
     return max(mm_to_bu(scene, 0.02), 1.0e-7)
 
 
+def _key_joint(scene,settings,r,q,a,b,fa,fb):
+    c = _coplanar_edge_contact(fa,fb,scene,settings)
+    mid = (c["start"]+c["end"])/2
+    d,k = c["direction"].normalized(),c["out_a"].normalized()
+    w,h,g = [mm_to_bu(scene,q[x]) for x in ("pin_width","pin_depth","pin_gap")]
+    t = fa["thickness"]
+    if abs(t-fb["thickness"])>_joint_epsilon(scene) or w*1.6+2*g>=(c["end"]-c["start"]).length:
+        raise RuntimeError("插销要求等厚板，且端宽须小于公共边")
+    def profile(gap):
+        x,y,z = w/2+gap,h+gap,w*.8+gap
+        return [mid+d*u+k*v for u,v in [(-z,-y),(z,-y),(x,0),(z,y),(-z,y),(-x,0)]]
+    for obj,fr,sign in [(a,fa,-1),(b,fb,1)]:
+        for pt in profile(g):
+            if (pt-mid).dot(k)*sign>0 and not _frame_contains_2d(fr,(pt.dot(fr["u"]),pt.dot(fr["v"]))):
+                raise RuntimeError("插销深度超过板面")
+        tool = _make_prism_helper(scene,r.joint_id,obj,"DIFFERENCE","FF_Key",profile(g),fr["n"],t+4*_joint_epsilon(scene))
+        _add_joint_boolean(obj,tool,r.joint_id,"DIFFERENCE","KEY")
+    r.extra_geometry = _prism_geometry("插销",profile(0),fa["n"],t)
+    return 2,"独立双燕尾插销"
+
+
 def _generate_edge_insert(scene, settings, record, params, a, b, fa, fb):
     allow_boundary = bool(params.get(
         "allow_boundary_insert", getattr(settings, "joint_allow_boundary_insert", True)
@@ -1658,6 +1679,9 @@ def joint_params_from_settings(settings):
         "round_slots": settings.joint_round_slots,
         "radius_mm": settings.joint_radius_mm,
         "lead_mm": settings.joint_lead_mm,
+        "pin_width": settings.pin_width,
+        "pin_depth": settings.pin_depth,
+        "pin_gap": settings.pin_gap,
         "extension_mm": settings.joint_extension_mm,
         "tolerance_mm": settings.joint_tolerance_mm,
         "fit_mm": settings.joint_fit_mm,
@@ -1746,6 +1770,9 @@ def _require_current_joint(scene, r):
     a, b = _ends(r)
     if not a or not b or not r.joint_state or a.name not in scene.objects or b.name not in scene.objects:
         raise RuntimeError(f"{r.name} 请检查板件并重算连接")
+    if r.joint_type in EXTRA_MODES and (not r.insert or r.insert.name not in scene.objects or
+            r.insert.get("ff_accessory")!=r.joint_id or r.insert.parent!=a):
+        raise RuntimeError("缺少连接配件，请重算连接")
     if not _joint_matches(r, a, b, scene):
         raise RuntimeError(f"{r.name} 板形、板厚或相对位置已变，请重算连接")
     count = sum(1 for o in (a, b) for m in o.modifiers
@@ -1767,7 +1794,7 @@ def _check_connections(scene, objects, check_outline=True):
                 raise RuntimeError(f"{obj.name} 轮廓圆角已过期，请同步工程")
     for r in scene.flatfab_joints:
         a, b = _ends(r)
-        if a not in targets and b not in targets:
+        if a not in targets and b not in targets and r.insert not in targets:
             continue
         _require_current_joint(scene, r)
         if not scene.flatfab_settings.use_modifiers:
@@ -1898,7 +1925,39 @@ def _stage_joint(context, record, params_json=None):
     return staged, result
 
 
+EXTRA_MODES = {"KEY",}
+
+
+def _drop_insert(r):
+    if r.insert and r.insert.get("ff_accessory")==r.joint_id:
+        _remove_flat(r.insert)
+
+
+def _update_insert(r,staged):
+    verts,faces = vars(staged).pop("extra_geometry")
+    mesh = bpy.data.meshes.new("FlatFab 配件")
+    mesh.from_pydata(verts,[],faces)
+    mesh.update()
+    obj = r.insert
+    if not obj or obj.get("ff_accessory")!=r.joint_id:
+        obj = bpy.data.objects.new("FF_"+staged.joint_type,mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        r.insert = obj
+    else:
+        old = obj.data
+        obj.data = mesh
+        if not old.users:
+            bpy.data.meshes.remove(old)
+    obj["ff_accessory"] = staged.joint_id
+    obj.parent = staged.plate_a
+    obj.matrix_parent_inverse = obj.parent.matrix_world.inverted()
+    obj.matrix_basis = Matrix.Identity(4)
+
+
+
 def _commit_joint(record, staged):
+    if staged.joint_type in EXTRA_MODES:
+        _update_insert(record,staged)
     if record.joint_id:
         clear_joint_geometry(record.joint_id)
     for key, value in vars(staged).items():
@@ -1933,6 +1992,8 @@ def _build_joint(context, record):
         count, detail = _generate_edge_connect(scene, settings, record, params, a, b, fa, fb)
     elif record.joint_type == "H_CLASP":
         count, detail = _generate_h_clasp(scene, settings, record, params, a, b, fa, fb)
+    elif record.joint_type == "KEY":
+        count, detail = _key_joint(scene, settings, record, params, a, b, fa, fb)
     elif record.joint_type == "THROUGH":
         count, detail = _generate_through(scene, settings, record, params, a, b, fa, fb)
     else:
@@ -3930,6 +3991,7 @@ class FLATFAB_PG_JointRecord(PropertyGroup):
     helper_count: IntProperty()
     joint_id: StringProperty(name="连接 ID")
     name: StringProperty(name="连接名称")
+    insert: PointerProperty(type=bpy.types.Object)
     joint_type: EnumProperty(
         name="连接类型",
         items=(
@@ -3938,6 +4000,7 @@ class FLATFAB_PG_JointRecord(PropertyGroup):
             ("EDGE_CONNECT", "边连接", "两块共面板材的锯齿/楔形连接"),
             ("H_CLASP", "h 扣插", "两块垂直贴边板材生成相反朝向的 h 形互锁扣舌"),
             ("THROUGH", "贯穿", "自动判断贯穿片/接收板，并在接收板生成多区间投影槽"),
+            ("KEY", "独立插销", "独立插销"),
         ),
         default="EDGE_INSERT",
     )
@@ -4141,6 +4204,7 @@ class FLATFAB_OT_delete_joint(Operator):
         clear_joint_geometry(self.joint_id)
         index = _joint_record_index(scene, self.joint_id)
         if index >= 0:
+            _drop_insert(scene.flatfab_joints[index])
             scene.flatfab_joints.remove(index)
         scene.flatfab_last_result = "已删除连接定义及其 FlatFab 连接几何。"
         self.report({"INFO"}, scene.flatfab_last_result)
@@ -4156,6 +4220,7 @@ class FLATFAB_OT_delete_all_joints(Operator):
         scene = context.scene
         for record in list(scene.flatfab_joints):
             clear_joint_geometry(record.joint_id)
+            _drop_insert(record)
         scene.flatfab_joints.clear()
         scene.flatfab_last_result = "已删除全部参数化连接定义和连接几何。"
         self.report({"INFO"}, scene.flatfab_last_result)
@@ -4170,6 +4235,9 @@ def _load_record(context, record):
     settings.joint_round_slots = params.get("round_slots", False)
     settings.joint_radius_mm = params.get("radius_mm", 1.5)
     settings.joint_lead_mm = params.get("lead_mm", 0.0)
+    settings.pin_width = params.get("pin_width",8)
+    settings.pin_depth = params.get("pin_depth",9)
+    settings.pin_gap = params.get("pin_gap",0.1)
     settings.joint_extension_mm = params.get("extension_mm", 0.0)
     settings.joint_tolerance_mm = float(params.get("tolerance_mm", settings.joint_tolerance_mm))
     settings.joint_fit_mm = params.get("fit_mm", 0 if params.get("tolerance_width_only") else params.get("tolerance_mm", 0))
@@ -4631,6 +4699,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
             ("EDGE_CONNECT", "边连接", "A/B 共面贴边，生成锯齿或楔形拼接"),
             ("H_CLASP", "h 扣插", "两块垂直贴边板材生成互锁 h 形扣舌"),
             ("THROUGH", "贯穿", "自动判断贯穿方，并在接收板生成多区间投影槽"),
+            ("KEY", "独立插销", "独立插销"),
         ),
         default="EDGE_INSERT",
     )
@@ -4638,6 +4707,9 @@ class FLATFAB_PG_Settings(PropertyGroup):
     joint_radius_mm: FloatProperty(name="半径 (mm)", default=1.5, min=0.01)
     joint_lead_mm: FloatProperty(name="导入倒角 (mm)", min=0, default=0, precision=2,
                                  description="切去插齿自由端的两个角，0 关闭，保留齿根与槽宽")
+    pin_width: FloatProperty(name="腰宽",default=8,min=1)
+    pin_depth: FloatProperty(name="单侧深",default=9,min=1)
+    pin_gap: FloatProperty(name="单侧间隙",default=0.1,min=0)
     joint_extension_mm: FloatProperty(name="插齿额外伸出 (mm)", default=0.0, description="负值内缩，正值伸出")
     outline_radius_mm: FloatProperty(name="轮廓半径 (mm)", min=0.1, default=2, soft_max=10, precision=2)
     bevel_mm: FloatProperty(name="板件倒角 (mm)", default=1.0, min=1.0, max=3.0)
@@ -5761,7 +5833,7 @@ class FLATFAB_PT_main(Panel):
                 for r in matches:
                     label = settings.bl_rna.properties["joint_type"].enum_items[r.joint_type].name
                     row.operator("flatfab.load_joint_params", text=label).joint_id = r.joint_id
-            if settings.joint_type != "H_CLASP":
+            if settings.joint_type not in {"H_CLASP","KEY"}:
                 row = box.row(align=True)
                 row.prop(settings, "joint_tolerance_mm", text="公差")
                 row.prop(settings, "joint_tolerance_width_only", text="仅宽度")
@@ -5800,6 +5872,12 @@ class FLATFAB_PT_main(Panel):
                         op.index = i
                     box.operator("flatfab.add_joint_marker", text="增加标记", icon="ADD")
 
+            elif settings.joint_type == "KEY":
+                row = box.row(align=True)
+                row.prop(settings,"pin_width")
+                row.prop(settings,"pin_depth")
+                row = box.row(align=True)
+                row.prop(settings,"pin_gap")
             elif settings.joint_type == "CROSS":
                 box.separator()
                 row = box.row(align=True)
@@ -5855,7 +5933,7 @@ class FLATFAB_PT_main(Panel):
                     for record in scene.flatfab_joints:
                         sub = box.box()
                         row = sub.row(align=True)
-                        type_name = {"EDGE_INSERT":"边插", "CROSS":"十字插", "EDGE_CONNECT":"边连接", "H_CLASP":"h 扣插", "THROUGH":"贯穿"}.get(record.joint_type, record.joint_type)
+                        type_name = {"KEY":"独立插销","EDGE_INSERT":"边插", "CROSS":"十字插", "EDGE_CONNECT":"边连接", "H_CLASP":"h 扣插", "THROUGH":"贯穿"}.get(record.joint_type, record.joint_type)
                         arrow = "→" if record.joint_type in {"EDGE_INSERT", "THROUGH"} else "↔"
                         row.label(text=type_name + "  " + f" {arrow} ".join(_names(record)))
                         row = sub.row(align=True)

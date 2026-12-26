@@ -173,3 +173,36 @@ for edge in 'BTRL':
  assert abs(volume(o)-(21000-6*(3.3*9.3+5.7*2.6)))<.1,volume(o)
 assert f.flatten_selected()=={'FINISHED'}
 print('NUT PASS')
+def trial(kind):
+ scene=bpy.data.scenes.new(kind)
+ bpy.context.window.scene=scene
+ scene.unit_settings.scale_length=.001
+ settings=scene.flatfab_settings
+ settings.output_collection=kind+"Layout"
+ settings.joint_type=kind
+ if kind=='KEY':
+  a=plate(kind+"A",(60,60,3),(-30,0,0))
+  b=plate(kind+"B",(60,60,3),(30,0,0))
+ else:
+  a=plate(kind+"A",(80,60,3),(0,0,-1.5))
+  b=plate(kind+"B",(60,3,30),(0,0,15))
+ a.select_set(True)
+ assert f.create_joint()=={'FINISHED'}
+ return scene,settings,a,b
+s,p,a,b=trial('KEY')
+r=s.flatfab_joints[0]
+ins=r.insert
+before=volume(ins)
+p.pin_width=10
+assert f.create_joint()=={'FINISHED'}
+assert len(s.flatfab_joints)==1 and r.insert==ins
+assert abs(volume(ins)-before)>.01
+m._require_current_joint(s,r)
+p.pin_width=1
+m._load_record(bpy.context,r)
+assert p.pin_width==10
+ins.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
+assert not any(obj.get('ff_accessory') for obj in s.objects)
+print('KEY PASS')
