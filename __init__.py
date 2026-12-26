@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (1, 9, 0)
+ADDON_VERSION = (1, 9, 1)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1437,7 +1437,7 @@ def _generate_edge_connect(scene, settings, record, params, a, b, fa, fb):
         # at a coplanar boundary and therefore remain uncut with Exact Boolean.
         cutter_width = width + tol * 2.0
         cutter_depth = depth + (0.0 if width_only else tol) + eps * 4.0
-        cutter_base = center - outward * (tol + eps * 2.0)
+        cutter_base = center - outward * (eps * 2.0)
         cut_poly = _dovetail_polygon(cutter_base, d, outward, cutter_width, cutter_depth, ratio)
         cut_poly = [_project_point_to_plane(p, fr["n"], fr["center_d"]) for p in cut_poly]
         cutter = _make_prism_helper(
@@ -1559,8 +1559,8 @@ def _generate_through(scene, settings, record, params, a, b, fa, fb):
     # reverse switch remains available for intentionally opposite assembly.
     fa["_through_segments"] = common["segments_a"]
     fb["_through_segments"] = common["segments_b"]
-    score_a = _through_role_score(fa, common)
-    score_b = _through_role_score(fb, common)
+    score_a = (*_through_role_score(fa, common), a.name.casefold(), a.name)
+    score_b = (*_through_role_score(fb, common), b.name.casefold(), b.name)
     penetrator, receiver, fp, fr = (a, b, fa, fb) if score_a <= score_b else (b, a, fb, fa)
     if bool(params.get("through_reverse", False)):
         penetrator, receiver, fp, fr = receiver, penetrator, fr, fp
@@ -3184,7 +3184,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
     use_lock_groups: BoolProperty(
         name="锁组作为整体",
-        description="保持方向排版时，把同一 lock 组内的多个零件视为一个整体移动",
+        description="保留方向时，把同一 lock 组内的多个零件视为一个整体移动",
         default=True,
     )
     use_name_lock_groups: BoolProperty(
@@ -3301,14 +3301,15 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
 
     # UI fold state
+    ui_detection: BoolProperty(name="接触检测设置", default=False)
     ui_fold_setup: BoolProperty(name="展开单位与实体化", default=True)
     ui_fold_joints: BoolProperty(name="展开参数化连接", default=True)
     ui_fold_joint_records: BoolProperty(name="展开连接记录", default=False)
     ui_fold_flatten: BoolProperty(name="展开 1:1 展平", default=True)
     ui_fold_transform: BoolProperty(name="展开方向与锁组", default=False)
-    ui_fold_layout: BoolProperty(name="展开排版", default=True)
-    ui_fold_export: BoolProperty(name="展开导出", default=True)
-    ui_fold_uv: BoolProperty(name="展开 UV", default=True)
+    ui_fold_layout: BoolProperty(name="展开排版", default=False)
+    ui_fold_export: BoolProperty(name="展开导出", default=False)
+    ui_fold_uv: BoolProperty(name="展开 UV", default=False)
     ui_fold_manage: BoolProperty(name="展开输出管理", default=False)
 
     export_format: EnumProperty(
@@ -3494,7 +3495,7 @@ class FLATFAB_OT_repack(Operator):
 
 class FLATFAB_OT_repack_preserve(Operator):
     bl_idname = "flatfab.repack_preserve"
-    bl_label = "保持方向排版"
+    bl_label = "保留方向"
     bl_description = "只平移现有零件进行排版；保留当前旋转、镜像、缩放以及锁组内部相对位置"
     bl_options = {"REGISTER", "UNDO"}
 
@@ -3517,7 +3518,7 @@ class FLATFAB_OT_repack_preserve(Operator):
         else:
             remove_sheet_preview(collection)
 
-        scene.flatfab_last_result = f"保持方向排版 {len(objects)} 个板件"
+        scene.flatfab_last_result = f"保留方向 {len(objects)} 个板件"
         if info["group_count"]:
             scene.flatfab_last_result += (
                 f"；识别 {info['group_count']} 个锁组 / {info['locked_parts']} 个组内零件"
@@ -3595,7 +3596,7 @@ class FLATFAB_OT_rotate_selected_90(Operator):
 class FLATFAB_OT_assign_lock_group(Operator):
     bl_idname = "flatfab.assign_lock_group"
     bl_label = "连接为锁组"
-    bl_description = "把选中的展平零件标记为同一个锁组；保持方向排版时整体移动"
+    bl_description = "把选中的展平零件标记为同一个锁组；保留方向时整体移动"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -3883,20 +3884,25 @@ class FLATFAB_PT_main(Panel):
     bl_category = "制造"
 
     def fold_header(self, layout, settings, prop_name, title, icon="NONE"):
-        box = layout.box()
-        row = box.row(align=True)
-        opened = getattr(settings, prop_name)
-        row.prop(settings, prop_name, text="", icon="TRIA_DOWN" if opened else "TRIA_RIGHT", emboss=False)
-        row.label(text=title, icon=icon)
-        return box, opened
+        header, body = layout.panel_prop(settings, prop_name)
+        header.label(text=title, icon=icon)
+        return body, body is not None
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
         settings = scene.flatfab_settings
 
+        layout.use_property_decorate = False
+        selected = {obj.name for obj in context.selected_objects
+                    if obj.type == "MESH" and not any(obj.get(k) for k in
+                    (GENERATED_TAG, SHEET_TAG, JOINT_HELPER_TAG))}
+        summary = layout.row()
+        summary.label(text=f"选中 {len(selected)} 块板件", icon="MESH_CUBE")
+        summary.label(text=f"{len(scene.flatfab_joints)} 个连接", icon="LINKED")
+
         # 1. Units / Solidify
-        box, opened = self.fold_header(layout, settings, "ui_fold_setup", "① 单位 / 实体化", "MOD_SOLIDIFY")
+        box, opened = self.fold_header(layout, settings, "ui_fold_setup", "板件准备", "MOD_SOLIDIFY")
         if opened:
             row = box.row(align=True)
             op = row.operator("flatfab.set_scene_unit", text="毫米 (mm)")
@@ -3904,40 +3910,35 @@ class FLATFAB_PT_main(Panel):
             op = row.operator("flatfab.set_scene_unit", text="厘米 (cm)")
             op.unit = "CM"
             units = scene.unit_settings
-            current_unit = getattr(units, "length_unit", "") or "ADAPTIVE"
-            box.label(text=f"当前：METRIC / {current_unit} / scale {units.scale_length:g}", icon="INFO")
+            box.label(text=f"{units.length_unit}  ·  比例 {units.scale_length:g}", icon="INFO")
+            box.prop(settings, "solidify_thickness_mm")
+            box.prop(settings, "solidify_offset", expand=True)
+            col = box.column(align=True)
+            col.scale_y = 1.15
+            col.operator("flatfab.apply_solidify", text="添加 / 更新实体化", icon="MOD_SOLIDIFY")
+            box.separator()
             row = box.row(align=True)
-            row.prop(settings, "solidify_thickness_mm")
-            row.prop(settings, "solidify_offset", expand=True)
-            col = box.column(align=True); col.scale_y = 1.15
-            col.operator("flatfab.apply_solidify", text="给选中板件添加 / 更新实体化", icon="MOD_SOLIDIFY")
-            col.prop(settings, "bevel_mm")
-            col.operator("flatfab.bevel", icon="MOD_BEVEL")
-            box.label(text="已有 Solidify 会直接更新；厚度按实际 mm 换算，偏移固定为 +1 / -1", icon="INFO")
+            row.prop(settings, "bevel_mm", text="倒角 (mm)")
+            row.operator("flatfab.bevel", text="更新倒角", icon="MOD_BEVEL")
 
         # 2. Parametric joints
-        box, opened = self.fold_header(layout, settings, "ui_fold_joints", "② 参数化插口 / 插槽", "MOD_BOOLEAN")
+        box, opened = self.fold_header(layout, settings, "ui_fold_joints", "参数化连接", "MOD_BOOLEAN")
         if opened:
-            box.label(text="选择两个原始板件；连接角色由几何自动识别，不依赖活动对象", icon="INFO")
-            box.prop(settings, "joint_type", expand=True)
-            row = box.row(align=True)
-            row.prop(settings, "joint_tolerance_mm")
-            row.prop(settings, "joint_tolerance_width_only")
+            box.prop(settings, "joint_type", text="连接方式")
             if settings.joint_type != "H_CLASP":
-                row = box.row(align=True)
+                fields = box.column(align=True)
+                fields.prop(settings, "joint_tolerance_mm")
+                fields.prop(settings, "joint_tolerance_width_only")
+                row = fields.row(align=True)
                 row.prop(settings, "joint_round_slots")
                 if settings.joint_round_slots:
                     row.prop(settings, "joint_radius_mm")
             if settings.joint_type == "EDGE_INSERT":
                 box.prop(settings, "joint_extension_mm")
-            adv = box.row(align=True)
-            adv.prop(settings, "joint_detect_tolerance_mm")
-            adv.prop(settings, "joint_angle_tolerance_deg")
 
             if settings.joint_type == "EDGE_INSERT":
                 box.prop(settings, "joint_allow_boundary_insert")
                 box.separator()
-                box.label(text="边插：自动识别‘边 = 插齿方 / 面 = 插槽方’")
                 box.prop(settings, "joint_tooth_mode", expand=True)
                 if settings.joint_tooth_mode == "AVERAGE":
                     box.prop(settings, "joint_average_input", expand=True)
@@ -3950,10 +3951,7 @@ class FLATFAB_PT_main(Panel):
                     row.prop(settings, "joint_tooth_count")
                     row.prop(settings, "joint_tooth_width_mm")
                     box.prop(settings, "joint_point_edge_distance_mm")
-                    box.label(text="边缘距离不计入内部均匀间隙；单齿始终居中，不受齿间隙限制", icon="INFO")
-                    box.label(text="两个及以上点齿时，齿宽不能超过相邻齿之间的内部均匀间隙", icon="INFO")
                 else:
-                    box.label(text="标记间距从上一齿末端开始累计；第 1 个从边起点累计")
                     for i, marker in enumerate(settings.joint_markers):
                         row = box.row(align=True)
                         row.label(text=f"标记 {i + 1}")
@@ -3962,14 +3960,10 @@ class FLATFAB_PT_main(Panel):
                         op = row.operator("flatfab.remove_joint_marker", text="", icon="X")
                         op.index = i
                     box.operator("flatfab.add_joint_marker", text="增加标记", icon="ADD")
-                box.label(text="齿深自动等于接收板厚；槽宽按插齿板厚 + 公差计算", icon="INFO")
 
             elif settings.joint_type == "CROSS":
                 box.separator()
                 box.prop(settings, "joint_cross_reverse")
-                box.label(text="每个真实重叠区间固定二等分：一半切第一块板，一半切第二块板", icon="INFO")
-                box.label(text="若一块板位于另一块重叠区间内部，会自动向外补进入缝；反转可换方向", icon="INFO")
-                box.label(text="斜交槽宽 = 对方板厚 / sin(交角)，无‘段数’参数", icon="INFO")
 
             elif settings.joint_type == "EDGE_CONNECT":
                 box.separator()
@@ -3979,7 +3973,6 @@ class FLATFAB_PT_main(Panel):
                 box.prop(settings, "joint_edge_wedge")
                 if settings.joint_edge_wedge:
                     box.prop(settings, "joint_edge_wedge_ratio")
-                box.label(text="共面贴边后 A/B 双向生成 UNION 齿 + DIFFERENCE 槽；切刀会跨过接缝保证真实相交", icon="INFO")
 
             elif settings.joint_type == "H_CLASP":
                 box.separator()
@@ -3990,29 +3983,34 @@ class FLATFAB_PT_main(Panel):
                 row.prop(settings, "joint_h_count")
                 row.prop(settings, "joint_h_chamfer_mm")
                 box.prop(settings, "joint_h_reverse")
-                box.label(text="垂直贴边板件双向生成 L 形扣舌；扣体宽度自动为对方板厚的 2 倍", icon="INFO")
-                box.label(text="总体长度 = 连板根部长度 + 插舌长度；倒角默认 1 mm", icon="INFO")
 
             else:
                 box.separator()
                 box.prop(settings, "joint_through_reverse")
-                box.label(text="贯穿方默认按重叠线支持长度/板面范围自动判断；必要时可反转", icon="INFO")
-                box.label(text="使用多区间 polygon clipping：凹轮廓、孔洞、多个分离穿越区间会分别开槽", icon="INFO")
 
-            col = box.column(align=True); col.scale_y = 1.25
-            col.operator("flatfab.create_joint", text="生成 / 更新参数化连接", icon="MOD_BOOLEAN")
+            box.separator(factor=0.5)
+            box.prop(settings, "ui_detection", icon="TRIA_DOWN" if settings.ui_detection else "TRIA_RIGHT",
+                     emboss=False)
+            if settings.ui_detection:
+                box.prop(settings, "joint_detect_tolerance_mm")
+                box.prop(settings, "joint_angle_tolerance_deg")
+            exists = any(r.joint_type == settings.joint_type and
+                         {r.object_a, r.object_b} == selected for r in scene.flatfab_joints)
+            action = box.row()
+            action.scale_y = 1.35
+            action.enabled = len(selected) == 2
+            action.operator("flatfab.create_joint", text="更新参数化连接" if exists else "生成参数化连接",
+                            icon="FILE_REFRESH" if exists else "MOD_BOOLEAN")
             if settings.joint_type == "EDGE_INSERT":
-                col.operator("flatfab.create_edge_insert_batch", text="批量生成 / 更新选中板件的边插", icon="AUTOMERGE_ON")
+                batch = box.row()
+                batch.enabled = len(selected) >= 2
+                batch.operator("flatfab.create_edge_insert_batch", text="批量生成 / 更新边插", icon="AUTOMERGE_ON")
+            if len(selected) != 2 and (settings.joint_type != "EDGE_INSERT" or len(selected) < 2):
+                box.label(text="请选择两块原始板件", icon="INFO")
 
-            if len(scene.flatfab_joints):
-                box.separator()
-                records_open = settings.ui_fold_joint_records
-                row = box.row(align=True)
-                row.prop(
-                    settings, "ui_fold_joint_records", text="",
-                    icon="TRIA_DOWN" if records_open else "TRIA_RIGHT", emboss=False,
-                )
-                row.label(text=f"已记录连接：{len(scene.flatfab_joints)}")
+            if scene.flatfab_joints:
+                box, records_open = self.fold_header(layout, settings, "ui_fold_joint_records",
+                                                      f"连接记录  ({len(scene.flatfab_joints)})", "LINKED")
                 if records_open:
                     for record in scene.flatfab_joints:
                         sub = box.box()
@@ -4020,31 +4018,34 @@ class FLATFAB_PT_main(Panel):
                         type_name = {"EDGE_INSERT":"边插", "CROSS":"十字插", "EDGE_CONNECT":"边连接", "H_CLASP":"h 扣插", "THROUGH":"贯穿"}.get(record.joint_type, record.joint_type)
                         arrow = "→" if record.joint_type in {"EDGE_INSERT", "THROUGH"} else "↔"
                         row.label(text=f"{type_name}  {record.object_a} {arrow} {record.object_b}")
+                        row = sub.row(align=True)
                         op = row.operator("flatfab.load_joint_params", text="载入"); op.joint_id = record.joint_id
                         op = row.operator("flatfab.apply_joint_params", text="应用"); op.joint_id = record.joint_id
                         op = row.operator("flatfab.regenerate_joint", text="重算", icon="FILE_REFRESH"); op.joint_id = record.joint_id
-                        op = row.operator("flatfab.clear_joint_geometry", text="清几何"); op.joint_id = record.joint_id
+                        row = sub.row(align=True)
+                        op = row.operator("flatfab.clear_joint_geometry", text="清除几何"); op.joint_id = record.joint_id
                         op = row.operator("flatfab.delete_joint", text="", icon="TRASH"); op.joint_id = record.joint_id
-                        if record.status:
-                            sub.label(text=record.status[:78])
+
                     row = box.row(align=True)
                     row.operator("flatfab.regenerate_all_joints", text="重算全部", icon="FILE_REFRESH")
                     row.operator("flatfab.clear_joint_geometry", text="清除全部几何")
-                box.operator("flatfab.delete_all_joints", text="删除全部连接定义", icon="TRASH")
+                    box.operator("flatfab.delete_all_joints", text="删除全部连接定义", icon="TRASH")
 
         # 3. Flatten
-        box, opened = self.fold_header(layout, settings, "ui_fold_flatten", "③ 1:1 展平", "MODIFIER")
+        box, opened = self.fold_header(layout, settings, "ui_fold_flatten", "展平 · 1:1", "MODIFIER")
         if opened:
-            col = box.column(align=True); col.scale_y = 1.2
-            col.operator("flatfab.flatten_selected", icon="MODIFIER")
+
             box.prop(settings, "projection_mode")
             row = box.row(align=True); row.prop(settings, "angle_tolerance"); row.prop(settings, "plane_tolerance_mm")
             box.prop(settings, "use_modifiers")
             box.prop(settings, "long_side_horizontal")
             box.prop(settings, "clear_before_build")
+            action = box.row()
+            action.scale_y = 1.25
+            action.operator("flatfab.flatten_selected", text="展平选中板件", icon="MODIFIER")
 
         # 4. Transform / lock
-        box, opened = self.fold_header(layout, settings, "ui_fold_transform", "④ 方向 / 镜像 / 锁组", "ORIENTATION_GLOBAL")
+        box, opened = self.fold_header(layout, settings, "ui_fold_transform", "旋转、镜像与锁组", "ORIENTATION_GLOBAL")
         if opened:
             row = box.row(align=True)
             op=row.operator("flatfab.rotate_selected_90", text="+90°"); op.direction="CCW"
@@ -4062,11 +4063,11 @@ class FLATFAB_PT_main(Panel):
                 box.operator("flatfab.clear_lock_group", text="解除手动锁组")
 
         # 5. Layout
-        box, opened = self.fold_header(layout, settings, "ui_fold_layout", "⑤ 排版 / 板材", "MESH_GRID")
+        box, opened = self.fold_header(layout, settings, "ui_fold_layout", "板材排版", "MESH_GRID")
         if opened:
             row=box.row(align=True)
-            row.operator("flatfab.repack_preserve", text="保持方向排版", icon="CON_LOCLIKE")
-            row.operator("flatfab.repack", text="自动重排（重置）", icon="FILE_REFRESH")
+            row.operator("flatfab.repack_preserve", text="保留方向", icon="CON_LOCLIKE")
+            row.operator("flatfab.repack", text="自动重排", icon="FILE_REFRESH")
             box.operator("flatfab.select_layout", icon="RESTRICT_SELECT_OFF")
             box.prop(settings, "use_sheet_size")
             if settings.use_sheet_size:
@@ -4089,14 +4090,14 @@ class FLATFAB_PT_main(Panel):
                     box.label(text=f"当前布局：{len(objs)} 件 / {bounds[2]-bounds[0]:.1f} × {bounds[3]-bounds[1]:.1f} mm")
 
         # 6. Export
-        box, opened = self.fold_header(layout, settings, "ui_fold_export", "⑥ SVG / DXF / PDF 导出", "EXPORT")
+        box, opened = self.fold_header(layout, settings, "ui_fold_export", "导出刀线", "EXPORT")
         if opened:
             box.prop(settings,"export_format", expand=True)
             box.prop(settings,"export_scope")
             box.prop(settings,"export_page_mode")
             if settings.export_page_mode == "SHEET":
                 box.label(text=f"页面：{settings.sheet_width_mm:g} × {settings.sheet_height_mm:g} mm")
-                box.label(text="SHEET 模式保持当前 XY 坐标，不重新归位", icon="INFO")
+                box.label(text="保留当前 XY 坐标", icon="INFO")
             else:
                 box.prop(settings,"export_margin_mm")
             box.prop(settings,"export_line_width_mm")
@@ -4105,34 +4106,30 @@ class FLATFAB_PT_main(Panel):
             if settings.export_labels:
                 box.prop(settings,"label_size_mm")
                 if settings.export_format == "PDF":
-                    box.label(text="PDF 内置字体不含完整中文；中文名可能显示为 ?", icon="INFO")
+                    box.label(text="PDF 中文标签可能缺字", icon="INFO")
             col=box.column(align=True); col.scale_y=1.2; col.operator("flatfab.export_layout", icon="EXPORT")
 
         # 7. UV
-        box, opened = self.fold_header(layout, settings, "ui_fold_uv", "⑦ 更新 UV", "UV_DATA")
+        box, opened = self.fold_header(layout, settings, "ui_fold_uv", "UV 同步", "UV_DATA")
         if opened:
             box.label(text=f"UV 图层：{UV_MAP_NAME}")
-            box.label(text="按当前整张 SVG 页面坐标映射原始板件", icon="INFO")
-            box.label(text="固定按全部展平结果，与‘导出范围=全部’对应", icon="INFO")
-            box.label(text="板材边框/文字不参与；PS 中请勿裁切画布", icon="INFO")
+            box.label(text="按完整导出画布映射，请保留画布尺寸", icon="INFO")
             col=box.column(align=True); col.scale_y=1.2; col.operator("flatfab.update_uv", icon="UV_DATA")
 
         # 8. Manage
-        box, opened = self.fold_header(layout, settings, "ui_fold_manage", "⑧ 输出管理", "OUTLINER_COLLECTION")
+        box, opened = self.fold_header(layout, settings, "ui_fold_manage", "输出管理", "OUTLINER_COLLECTION")
         if opened:
             box.prop(settings,"output_collection")
             box.prop(settings,"prefix")
             box.operator("flatfab.clear_layout", icon="TRASH")
 
         if scene.flatfab_last_result:
-            info=layout.box(); info.label(text="最近结果")
-            text=scene.flatfab_last_result
-            while len(text)>42:
-                info.label(text=text[:42]); text=text[42:]
-            if text: info.label(text=text)
-
-        layout.separator()
-        layout.label(text="连接非破坏可重算；刀线/排版保持真实 XY；UV 同步原始板件。")
+            info = layout.box()
+            info.label(text="最近操作", icon="INFO")
+            width = max(12, int(context.region.width / (15 * context.preferences.system.ui_scale)) - 3)
+            text = scene.flatfab_last_result
+            for start in range(0, len(text), width):
+                info.label(text=text[start:start + width])
 
 
 classes = (
