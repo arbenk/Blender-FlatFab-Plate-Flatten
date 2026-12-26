@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (1, 9, 3)
+ADDON_VERSION = (1, 9, 4)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1745,8 +1745,6 @@ def _cut_state(obj, scene, settings):
 
 
 def _check_lines(scene, objects):
-    seen = set()
-    segments = []
     outlines = []
     for flat in objects:
         degree = [0] * len(flat.data.vertices)
@@ -1759,15 +1757,22 @@ def _check_lines(scene, objects):
         if not chains:
             raise RuntimeError(f"{flat.name} 缺少刀线")
         outlines.append((flat.name, chains))
+    _validate_outlines(outlines)
+
+
+def _validate_outlines(outlines):
+    seen = set()
+    segments = []
+    for label, chains in outlines:
         for chain in chains:
             if len(chain) < 4 or chain[0] != chain[-1]:
-                raise RuntimeError(f"{flat.name} 刀线未闭合")
+                raise RuntimeError(f"{label} 刀线未闭合")
             for a, b in zip(chain, chain[1:]):
                 edge = tuple(sorted(tuple(round(c, 4) for c in pt) for pt in (a, b)))
                 if edge[0] == edge[1] or edge in seen:
-                    raise RuntimeError(f"{flat.name} 存在零长或重复刀线")
+                    raise RuntimeError(f"{label} 存在零长或重复刀线")
                 seen.add(edge)
-                segments.append((*edge, flat.name))
+                segments.append((*edge, label))
 
     # Sweep in X and reject interior crossings or partial collinear overlaps.
     active = []
@@ -2478,6 +2483,63 @@ def export_object_data(scene, objects):
     return data
 
 
+def _offset_contour(chain, amount):
+    """Offset a simple closed polyline in mm. Refuse collapsed corners."""
+    pts = chain[:-1]
+    area = _poly_area2(pts)
+    if abs(area) < 1e-8:
+        raise RuntimeError("轮廓面积不足，无法补偿")
+    delta = amount if area > 0 else -amount
+    directions = []
+    for i, (x,y) in enumerate(pts):
+        dx, dy = x - pts[i-1][0], y - pts[i-1][1]
+        length = math.hypot(dx,dy)
+        if length < 1e-8:
+            raise RuntimeError("补偿前发现零长边")
+        directions.append((dx/length,dy/length))
+    result = []
+    for i, (x,y) in enumerate(pts):
+        ux, uy = directions[i]
+        vx, vy = directions[(i+1) % len(pts)]
+        divisor = 1 + ux*vx + uy*vy
+        if divisor < 0.03125:
+            raise RuntimeError("尖角过小，无法可靠补偿")
+        result.append((x + (uy+vy)*delta/divisor, y - (ux+vx)*delta/divisor))
+    for i, (x,y) in enumerate(result):
+        dx,dy = directions[i]
+        if (x-result[i-1][0])*dx + (y-result[i-1][1])*dy <= 0.0001:
+            raise RuntimeError("切缝过大，补偿会吞掉细节或使槽口闭合")
+    if _poly_area2(result)*area <= 0:
+        raise RuntimeError("切缝过大，轮廓已退化")
+    return result + [result[0]]
+
+
+def _contour_depths(chains):
+    return [sum(_point_in_poly2(chain[0],other) for other in chains if other is not chain)
+            for chain in chains]
+
+
+def _manufacturing_data(scene, objects):
+    settings = scene.flatfab_settings
+    data = export_object_data(scene, objects)
+    if settings.use_kerf:
+        if settings.kerf_mm <= 0:
+            raise RuntimeError("请填写实测切缝全宽，或关闭补偿")
+        radius = settings.kerf_mm / 2
+        for part in data:
+            depths = _contour_depths(part["chains"])
+            try:
+                shifted = [_offset_contour(chain, -radius if depth % 2 else radius)
+                           for chain,depth in zip(part["chains"],depths)]
+                if _contour_depths(shifted) != depths:
+                    raise RuntimeError("补偿改变了轮廓的包含关系")
+            except RuntimeError as exc:
+                raise RuntimeError(f"{part['name']}  {exc}") from exc
+            part["chains"] = shifted
+        _validate_outlines([(d["name"],d["chains"]) for d in data])
+    return data
+
+
 def compute_export_page(settings, object_data):
     pts = [p for d in object_data for chain in d["chains"] for p in chain]
     if not pts:
@@ -2904,6 +2966,8 @@ class FLATFAB_OT_apply_solidify(Operator):
                 added += 1
             else:
                 updated += 1
+            if settings.stock_name.strip():
+                obj["flatfab_stock"] = settings.stock_name.strip()
             _bevel_last(obj)
             mod.thickness = self._local_thickness(obj, context, desired_world)
             mod.offset = offset
@@ -3369,7 +3433,168 @@ class FLATFAB_OT_apply_joint_params(Operator):
         return {"FINISHED"}
 
 
+class FLATFAB_PG_Stock(PropertyGroup):
+    name: StringProperty()
+    values: StringProperty()
+
+
+STOCK_FIELDS = ("nominal_mm", "solidify_thickness_mm", "kerf_mm", "joint_fit_mm",
+                "joint_tolerance_width_only", "joint_tolerance_mm", "joint_radius_mm",
+                "joint_round_slots", "sheet_width_mm", "sheet_height_mm")
+
+
+class FLATFAB_OT_stock(Operator):
+    bl_idname = "flatfab.stock"
+    bl_label = "工程材料预设"
+    bl_options = {"UNDO"}
+    action: EnumProperty(items=(("SAVE","保存",""), ("LOAD","载入",""), ("REMOVE","删除","")))
+
+    def execute(self, context):
+        p = context.scene.flatfab_settings
+        name = p.stock_name.strip()
+        if not name:
+            self.report({"WARNING"}, "请填写材料名")
+            return {"CANCELLED"}
+        presets = p.stock_presets
+        item = presets.get(name)
+        if self.action == "SAVE":
+            if item is None:
+                item = presets.add()
+                item.name = name
+            item.values = json.dumps({k: getattr(p,k) for k in STOCK_FIELDS})
+        elif item is None:
+            self.report({"WARNING"}, "请先选择已保存的材料")
+            return {"CANCELLED"}
+        elif self.action == "LOAD":
+            values = json.loads(item.values)
+            for k in STOCK_FIELDS:
+                if k in values:
+                    setattr(p, k, values[k])
+            self.report({"INFO"}, "已载入材料参数，使用实体化应用实测厚度")
+        else:
+            presets.remove(presets.find(name))
+            p.stock_name = ""
+        return {"FINISHED"}
+
+
+def _gauge_widths(p):
+    return [round(p.solidify_thickness_mm + i * p.gauge_step_mm, 4)
+            for i in range(-p.gauge_pairs, p.gauge_pairs+1)]
+
+
+def _gauge_shape(p, widths):
+    depth = p.gauge_depth_mm
+    height = depth + 10
+    gap = max(4, p.solidify_thickness_mm)
+    length = sum(widths) + gap * (len(widths) + 1)
+    # Clockwise from the marked upper left corner, reversed for +Z.
+    pts = [(0,height-2),(2,height)]
+    labels = []
+    x = gap
+    for width in widths:
+        pts.extend([(x,height),(x,height-depth),(x+width,height-depth),(x+width,height)])
+        labels.append((x+width/2, width))
+        x += width + gap
+    pts.extend([(length,height),(length,0),(0,0)])
+    return pts, length, height, labels
+
+
+class FLATFAB_OT_gauge_svg(Operator, ExportHelper):
+    bl_idname = "flatfab.gauge_svg"
+    bl_label = "单独导出试片 SVG"
+    bl_description = "按当前实测厚度生成试片，使用导出区的切缝设置，不改变已有排版"
+    filename_ext = ".svg"
+    filter_glob: StringProperty(default="*.svg", options={"HIDDEN"})
+
+    def execute(self, context):
+        p = context.scene.flatfab_settings
+        widths = _gauge_widths(p)
+        if widths[0] <= 0 or (p.use_kerf and not 0 < p.kerf_mm < widths[0]):
+            self.report({"ERROR"}, "请检查试片槽宽和切缝全宽")
+            return {"CANCELLED"}
+        pts, length, height, labels = _gauge_shape(p, widths)
+        chain = pts + [pts[0]]
+        try:
+            if p.use_kerf:
+                chain = _offset_contour(chain, p.kerf_mm / 2)
+            _validate_outlines([("试片", [chain])])
+            margin = 2 + (p.kerf_mm/2 if p.use_kerf else 0)
+            w, h = length + 2*margin, height + 2*margin
+            path = " L ".join(f"{x+margin:.6f},{height-y+margin:.6f}" for x,y in chain[:-1])
+            lines = [
+                f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:.6f}mm" height="{h:.6f}mm" viewBox="0 0 {w:.6f} {h:.6f}">',
+                f'<path id="cut" fill="none" stroke="black" stroke-width="{p.export_line_width_mm:.6f}" d="M {path} Z"/>'
+            ]
+            if p.gauge_labels:
+                lines.append('<g id="engrave" fill="#2255bb" text-anchor="middle" font-family="sans-serif">')
+                for x, width in labels:
+                    text = f"{width:.4f}".rstrip("0").rstrip(".")
+                    size = min(1.6, (width+2)/len(text))
+                    lines.append(f'<text x="{x+margin:.6f}" y="{height-4+margin:.6f}" font-size="{size:.3f}">{text}</text>')
+                lines.append('</g>')
+            lines.append('</svg>')
+            with open(ensure_extension(self.filepath, "SVG"), "w", encoding="utf8") as out:
+                out.write(chr(10).join(lines))
+        except (OSError,RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"已导出 {len(widths)} 槽试片，尺寸单位 mm")
+        return {"FINISHED"}
+
+
+class FLATFAB_OT_gauge(Operator):
+    bl_idname = "flatfab.gauge"
+    bl_label = "生成公差测试板"
+    bl_description = "在游标创建实体化试片，斜角端为最窄槽。选中试片后可单独展平"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT"
+
+    def execute(self, context):
+        scene = context.scene
+        p = scene.flatfab_settings
+        widths = _gauge_widths(p)
+        if widths[0] <= 0 or (p.use_kerf and widths[0] <= p.kerf_mm):
+            self.report({"WARNING"}, "最小槽宽必须大于零和启用的切缝宽度")
+            return {"CANCELLED"}
+        pts, _, _, _ = _gauge_shape(p, widths)
+        name = f"试片_{widths[0]:g}-{widths[-1]:g}_步长{p.gauge_step_mm:g}"
+        mesh = bpy.data.meshes.new(name)
+        vertices = [(mm_to_bu(scene,x),mm_to_bu(scene,y),0) for x,y in reversed(pts)]
+        mesh.from_pydata(vertices, [], [list(range(len(vertices)))])
+        mesh.update()
+        obj = bpy.data.objects.new(name, mesh)
+        context.collection.objects.link(obj)
+        obj.location = scene.cursor.location
+        obj["flatfab_gauge_mm"] = widths
+        obj["flatfab_stock"] = p.stock_name
+        solid = obj.modifiers.new("FlatFab Solidify","SOLIDIFY")
+        solid.thickness = mm_to_bu(scene,p.solidify_thickness_mm)
+        solid.offset = 1
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        scene.flatfab_last_result = "从斜角端起 (mm)  " + " / ".join(f"{w:g}" for w in widths)
+        self.report({"INFO"}, scene.flatfab_last_result)
+        return {"FINISHED"}
+
+
 class FLATFAB_PG_Settings(PropertyGroup):
+    ui_stock: BoolProperty(name="材料与试片", default=False)
+    stock_presets: CollectionProperty(type=FLATFAB_PG_Stock)
+    stock_name: StringProperty(name="材料名", description="在当前场景内按名称保存或更新预设")
+    nominal_mm: FloatProperty(name="标称厚度", min=0.01, default=3, precision=3)
+    kerf_mm: FloatProperty(name="切缝全宽", min=0, default=0, precision=3,
+                           description="实际切缝全宽，导出时每侧补偿一半")
+    use_kerf: BoolProperty(name="切缝补偿", default=False,
+                           description="仅偏移导出刀线，请关闭加工软件中的同类补偿")
+    gauge_step_mm: FloatProperty(name="步长", min=0.001, default=0.05, precision=3)
+    gauge_labels: BoolProperty(name="刻字", default=False, description="SVG 蓝色文字单独分组，请在加工软件中设为雕刻")
+    gauge_pairs: IntProperty(name="每侧档数", min=1, max=15, default=3)
+    gauge_depth_mm: FloatProperty(name="槽深", min=1, default=12)
+
     output_collection: StringProperty(
         name="输出 Collection",
         default="FLAT_LAYOUT",
@@ -4044,7 +4269,7 @@ class FLATFAB_OT_preflight(Operator):
                 raise RuntimeError("请先展平板件")
             context.view_layer.update()
             _check_output(scene, flats)
-            page = compute_export_page(settings, export_object_data(scene, flats))
+            page = compute_export_page(settings, _manufacturing_data(scene, flats))
             if page["overflow"]:
                 raise RuntimeError("刀线超出导出页面，请检查页面与排版")
         except Exception as exc:
@@ -4079,7 +4304,9 @@ class FLATFAB_OT_update_uv(Operator):
             # UV always represents the complete current manufacturing layout.
             # Border/labels never enter this geometry calculation.
             _check_output(scene, flat_objects)
-            object_data = export_object_data(scene, flat_objects)
+            # Match the export canvas even in bounding-box mode. UV rows
+            # continue to map the original, uncompensated surface.
+            object_data = _manufacturing_data(scene, flat_objects)
             page = compute_export_page(settings, object_data)
         except Exception as exc:
             self.report({"ERROR"}, f"无法计算 UV 画布：{exc}")
@@ -4215,8 +4442,10 @@ class FLATFAB_OT_export_layout(Operator, ExportHelper):
 
         try:
             _check_output(scene, objects)
-            data = export_object_data(scene, objects)
+            data = _manufacturing_data(scene, objects)
             page = compute_export_page(settings, data)
+            if settings.use_kerf and page["overflow"]:
+                raise RuntimeError("补偿后越出板材，请留出边距或切换为包围盒页面")
             filepath = ensure_extension(self.filepath, settings.export_format)
 
             if settings.export_format == "SVG":
@@ -4292,6 +4521,38 @@ class FLATFAB_PT_main(Panel):
             row = box.row(align=True)
             row.prop(settings, "bevel_mm", text="倒角")
             row.operator("flatfab.bevel", text="更新倒角", icon="MOD_BEVEL")
+
+            block, show = self.fold_header(box, settings, "ui_stock", "材料与试片", "PRESET")
+            if show:
+                row = block.row(align=True)
+                row.prop(settings, "stock_name", text="名称")
+                row.operator("flatfab.stock", text="保存").action = "SAVE"
+                if settings.stock_presets:
+                    row = block.row(align=True)
+                    row.prop_search(settings, "stock_name", settings, "stock_presets", text="")
+                    row.operator("flatfab.stock", text="载入").action = "LOAD"
+                    row.operator("flatfab.stock", text="", icon="TRASH").action = "REMOVE"
+                row = block.row(align=True)
+                row.prop(settings,"nominal_mm",text="标称")
+                row.prop(settings,"solidify_thickness_mm",text="实测")
+                row = block.row(align=True)
+                row.prop(settings,"kerf_mm",text="切缝")
+                row.prop(settings,"joint_fit_mm",text="单侧余量")
+                block.prop(settings,"joint_tolerance_width_only")
+                block.separator(factor=0.5)
+                row = block.row(align=True)
+                row.prop(settings,"gauge_step_mm")
+                row.prop(settings,"gauge_pairs",text="每侧")
+                widths = _gauge_widths(settings)
+                block.label(text=f"斜角端起  {widths[0]:g} – {widths[-1]:g} mm · {len(widths)} 槽")
+                row = block.row(align=True)
+                row.prop(settings,"gauge_depth_mm")
+                row.operator("flatfab.gauge", text="生成试片", icon="ADD")
+                row = block.row(align=True)
+                row.prop(settings,"gauge_labels")
+                row.operator("flatfab.gauge_svg", text="试片 SVG", icon="EXPORT")
+                if settings.use_kerf:
+                    block.label(text=f"导出补偿全宽 {settings.kerf_mm:g} mm", icon="INFO")
 
         # 2. Parametric joints
         box, opened = self.fold_header(layout, settings, "ui_fold_joints", "02   参数化连接", "MOD_BOOLEAN")
@@ -4480,6 +4741,11 @@ class FLATFAB_PT_main(Panel):
         box, opened = self.fold_header(layout, settings, "ui_fold_export", "06   导出刀线", "EXPORT")
         if opened:
             box.row(align=True).prop(settings,"export_format", expand=True)
+            row = box.row(align=True)
+            row.prop(settings,"use_kerf")
+            row.prop(settings,"kerf_mm",text="全宽")
+            if settings.use_kerf:
+                box.label(text="请关闭加工软件的切缝补偿", icon="INFO")
             box.prop(settings,"export_scope")
             box.prop(settings,"export_page_mode")
             if settings.export_page_mode == "SHEET":
@@ -4529,7 +4795,11 @@ classes = (
     FLATFAB_OT_apply_solidify,
     FLATFAB_PG_JointMarker,
     FLATFAB_PG_JointRecord,
+    FLATFAB_PG_Stock,
     FLATFAB_PG_Settings,
+    FLATFAB_OT_stock,
+    FLATFAB_OT_gauge,
+    FLATFAB_OT_gauge_svg,
     FLATFAB_OT_add_joint_marker,
     FLATFAB_OT_remove_joint_marker,
     FLATFAB_OT_create_joint,

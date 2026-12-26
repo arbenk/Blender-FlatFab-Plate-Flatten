@@ -249,3 +249,70 @@ y.matrix_world = initial
 bpy.context.view_layer.update()
 assert f.preflight() == {'FINISHED'}
 print('SYNC PASS')
+
+# Material calibration, compensation and independent gauge output.
+import tempfile
+from pathlib import Path
+import xml.etree.ElementTree as ET
+bpy.ops.object.select_all(action='DESELECT')
+p.stock_name = '透明亚克力'
+p.solidify_thickness_mm = 2.92
+p.kerf_mm = 0.16
+p.joint_fit_mm = 0.04
+p.joint_tolerance_width_only = False
+f.stock(action='SAVE')
+p.solidify_thickness_mm = 5
+p.kerf_mm = 0
+f.stock(action='LOAD')
+assert abs(p.solidify_thickness_mm - 2.92) < 0.0001 and abs(p.kerf_mm - 0.16) < 0.0001
+assert f.gauge() == {'FINISHED'}
+g = bpy.context.object
+assert len(g['flatfab_gauge_mm']) == 7
+p.export_page_mode = 'CONTENT'
+f.flatten_selected()
+flats = m.generated_objects(bpy.data.collections[p.output_collection])
+bpy.context.view_layer.update()
+base = m.export_object_data(s, flats)
+p.use_kerf = True
+shift = m._manufacturing_data(s, flats)
+assert base == m.export_object_data(s, flats)
+
+def size(chain):
+    return max((x for x, y in chain)) - min((x for x, y in chain))
+assert abs(size(shift[0]['chains'][0]) - size(base[0]['chains'][0]) - 0.16) < 0.0001
+for reverse in [False, True]:
+    outer = [(0, 0), (20, 0), (20, 20), (0, 20), (0, 0)]
+    inner = [(5, 5), (15, 5), (15, 15), (5, 15), (5, 5)]
+    if reverse:
+        outer.reverse()
+        inner.reverse()
+    assert m._contour_depths([inner, outer]) == [1, 0]
+    assert abs(size(m._offset_contour(outer, 0.08)) - 20.16) < 0.0001
+    assert abs(size(m._offset_contour(inner, -0.08)) - 9.84) < 0.0001
+assert f.preflight() == {'FINISHED'}
+f.update_uv()
+with tempfile.TemporaryDirectory() as folder:
+    p.gauge_labels = True
+    gauge_path = Path(folder) / 'separate.svg'
+    assert f.gauge_svg(filepath=str(gauge_path)) == {'FINISHED'}
+    svg = ET.parse(gauge_path)
+    assert len(list(svg.iter('{http://www.w3.org/2000/svg}text'))) == 7
+    assert base == m.export_object_data(s, flats)
+    for fmt in ['SVG', 'DXF', 'PDF']:
+        path = Path(folder) / ('gauge.' + fmt.lower())
+        p.export_format = fmt
+        assert f.export_layout(filepath=str(path)) == {'FINISHED'}
+        assert path.stat().st_size > 100
+        if fmt == 'SVG':
+            import re
+            pts = [tuple(map(float, pair.split(','))) for pair in re.findall('[-.0-9]+,[-.0-9]+', next(ET.parse(path).iter('{http://www.w3.org/2000/svg}path')).attrib['d'])]
+            widths = sorted((round(abs(x - u), 3) for (x, y), (u, v) in zip(pts, pts[1:]) if abs(y - v) < 0.0001 and 2.5 < abs(x - u) < 3))
+            print('GAUGE CUTS', widths)
+            assert widths == [2.61, 2.66, 2.71, 2.76, 2.81, 2.86, 2.91]
+    path = str(Path(folder) / 'stock.blend')
+    bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    p = bpy.context.scene.flatfab_settings
+    assert len(p.stock_presets) == 1 and f.stock(action='LOAD') == {'FINISHED'}
+    assert f.stock(action='REMOVE') == {'FINISHED'}
+print('MATERIAL PASS')
