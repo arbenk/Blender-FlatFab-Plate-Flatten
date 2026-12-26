@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (1, 9, 1)
+ADDON_VERSION = (1, 9, 2)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1604,6 +1604,8 @@ def _generate_through(scene, settings, record, params, a, b, fa, fb):
 
 def joint_params_from_settings(settings):
     return {
+        "detect_tolerance_mm": settings.joint_detect_tolerance_mm,
+        "angle_tolerance_deg": settings.joint_angle_tolerance_deg,
         "round_slots": settings.joint_round_slots,
         "radius_mm": settings.joint_radius_mm,
         "extension_mm": settings.joint_extension_mm,
@@ -3017,6 +3019,93 @@ class FLATFAB_OT_delete_all_joints(Operator):
 
 
 
+def _load_record(context, record):
+    settings = context.scene.flatfab_settings
+    params = json.loads(record.params_json or "{}")
+    settings.joint_type = record.joint_type
+    settings.joint_round_slots = params.get("round_slots", False)
+    settings.joint_radius_mm = params.get("radius_mm", 1.5)
+    settings.joint_extension_mm = params.get("extension_mm", 0.0)
+    settings.joint_tolerance_mm = float(params.get("tolerance_mm", settings.joint_tolerance_mm))
+    settings.joint_tolerance_width_only = bool(params.get("tolerance_width_only", settings.joint_tolerance_width_only))
+    if hasattr(settings, "joint_allow_boundary_insert"):
+        settings.joint_allow_boundary_insert = bool(params.get(
+            "allow_boundary_insert", settings.joint_allow_boundary_insert
+        ))
+    settings.joint_tooth_mode = params.get("tooth_mode", settings.joint_tooth_mode)
+    settings.joint_average_input = params.get("average_input", settings.joint_average_input)
+    settings.joint_tooth_count = int(params.get("tooth_count", settings.joint_tooth_count))
+    settings.joint_tooth_width_mm = float(params.get("tooth_width_mm", settings.joint_tooth_width_mm))
+    settings.joint_point_edge_distance_mm = float(params.get("point_edge_distance_mm", settings.joint_point_edge_distance_mm))
+    settings.joint_cross_reverse = bool(params.get("cross_reverse", settings.joint_cross_reverse))
+    settings.joint_through_reverse = bool(params.get("through_reverse", settings.joint_through_reverse))
+    settings.joint_edge_depth_mm = float(params.get("edge_depth_mm", settings.joint_edge_depth_mm))
+    settings.joint_edge_wedge = bool(params.get("edge_wedge", settings.joint_edge_wedge))
+    settings.joint_edge_wedge_ratio = float(params.get("edge_wedge_ratio", settings.joint_edge_wedge_ratio))
+    settings.joint_h_tongue_length_mm = float(params.get("h_tongue_length_mm", settings.joint_h_tongue_length_mm))
+    settings.joint_h_total_length_mm = float(params.get("h_total_length_mm", settings.joint_h_total_length_mm))
+    settings.joint_h_count = int(params.get("h_count", settings.joint_h_count))
+    settings.joint_h_reverse = bool(params.get("h_reverse", settings.joint_h_reverse))
+    settings.joint_h_chamfer_mm = float(params.get("h_chamfer_mm", settings.joint_h_chamfer_mm))
+    settings.joint_markers.clear()
+    for marker in params.get("markers", []):
+        item = settings.joint_markers.add()
+        item.gap_mm = float(marker.get("gap_mm", 0.0))
+        item.width_mm = float(marker.get("width_mm", 1.0))
+    for key in ("detect_tolerance_mm", "angle_tolerance_deg"):
+        if key in params:
+            setattr(settings, "joint_" + key, float(params[key]))
+
+
+_last_selection = None
+
+
+def _selected_plates(context):
+    return [obj for obj in context.selected_objects
+            if obj.type == "MESH" and not any(obj.get(k) for k in
+            (GENERATED_TAG, SHEET_TAG, JOINT_HELPER_TAG))]
+
+
+def _pair_records(scene, names):
+    if len(names) != 2:
+        return []
+    return [r for r in scene.flatfab_joints if {r.object_a, r.object_b} == names]
+
+
+def _sync_selection(context):
+    global _last_selection
+    scene = context.scene
+    plates = _selected_plates(context)
+    key = (scene.as_pointer(), frozenset(obj.as_pointer() for obj in plates))
+    if key == _last_selection:
+        return
+    _last_selection = key
+    matches = _pair_records(scene, {obj.name for obj in plates})
+    if matches:
+        current = scene.flatfab_settings.joint_type
+        record = next((r for r in matches if r.joint_type == current), matches[-1])
+        _load_record(context, record)
+        for area in context.screen.areas if context.screen else ():
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def _watch_selection():
+    context = bpy.context
+    if context.window and context.mode == "OBJECT" and not context.window_manager.is_interface_locked:
+        try:
+            _sync_selection(context)
+        except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as exc:
+            print("FlatFab 载入连接失败", exc)
+    return 0.12
+
+
+@bpy.app.handlers.persistent
+def _reset_selection(_):
+    global _last_selection
+    _last_selection = None
+
+
 class FLATFAB_OT_load_joint_params(Operator):
     bl_idname = "flatfab.load_joint_params"
     bl_label = "载入连接参数"
@@ -3028,38 +3117,7 @@ class FLATFAB_OT_load_joint_params(Operator):
         if record is None:
             self.report({"ERROR"}, "找不到连接记录")
             return {"CANCELLED"}
-        settings = context.scene.flatfab_settings
-        params = json.loads(record.params_json or "{}")
-        settings.joint_type = record.joint_type
-        settings.joint_round_slots = params.get("round_slots", False)
-        settings.joint_radius_mm = params.get("radius_mm", 1.5)
-        settings.joint_extension_mm = params.get("extension_mm", 0.0)
-        settings.joint_tolerance_mm = float(params.get("tolerance_mm", settings.joint_tolerance_mm))
-        settings.joint_tolerance_width_only = bool(params.get("tolerance_width_only", settings.joint_tolerance_width_only))
-        if hasattr(settings, "joint_allow_boundary_insert"):
-            settings.joint_allow_boundary_insert = bool(params.get(
-                "allow_boundary_insert", settings.joint_allow_boundary_insert
-            ))
-        settings.joint_tooth_mode = params.get("tooth_mode", settings.joint_tooth_mode)
-        settings.joint_average_input = params.get("average_input", settings.joint_average_input)
-        settings.joint_tooth_count = int(params.get("tooth_count", settings.joint_tooth_count))
-        settings.joint_tooth_width_mm = float(params.get("tooth_width_mm", settings.joint_tooth_width_mm))
-        settings.joint_point_edge_distance_mm = float(params.get("point_edge_distance_mm", settings.joint_point_edge_distance_mm))
-        settings.joint_cross_reverse = bool(params.get("cross_reverse", settings.joint_cross_reverse))
-        settings.joint_through_reverse = bool(params.get("through_reverse", settings.joint_through_reverse))
-        settings.joint_edge_depth_mm = float(params.get("edge_depth_mm", settings.joint_edge_depth_mm))
-        settings.joint_edge_wedge = bool(params.get("edge_wedge", settings.joint_edge_wedge))
-        settings.joint_edge_wedge_ratio = float(params.get("edge_wedge_ratio", settings.joint_edge_wedge_ratio))
-        settings.joint_h_tongue_length_mm = float(params.get("h_tongue_length_mm", settings.joint_h_tongue_length_mm))
-        settings.joint_h_total_length_mm = float(params.get("h_total_length_mm", settings.joint_h_total_length_mm))
-        settings.joint_h_count = int(params.get("h_count", settings.joint_h_count))
-        settings.joint_h_reverse = bool(params.get("h_reverse", settings.joint_h_reverse))
-        settings.joint_h_chamfer_mm = float(params.get("h_chamfer_mm", settings.joint_h_chamfer_mm))
-        settings.joint_markers.clear()
-        for marker in params.get("markers", []):
-            item = settings.joint_markers.add()
-            item.gap_mm = float(marker.get("gap_mm", 0.0))
-            item.width_mm = float(marker.get("width_mm", 1.0))
+        _load_record(context, record)
         context.scene.flatfab_last_result = f"已把 {record.name} 的参数载入上方编辑区。"
         self.report({"INFO"}, context.scene.flatfab_last_result)
         return {"FINISHED"}
@@ -3301,6 +3359,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
 
     # UI fold state
+    ui_results: BoolProperty(name="最近操作", default=False)
     ui_detection: BoolProperty(name="接触检测设置", default=False)
     ui_fold_setup: BoolProperty(name="展开单位与实体化", default=True)
     ui_fold_joints: BoolProperty(name="展开参数化连接", default=True)
@@ -3884,9 +3943,14 @@ class FLATFAB_PT_main(Panel):
     bl_category = "制造"
 
     def fold_header(self, layout, settings, prop_name, title, icon="NONE"):
-        header, body = layout.panel_prop(settings, prop_name)
-        header.label(text=title, icon=icon)
-        return body, body is not None
+        group = layout.box()
+        opened = getattr(settings, prop_name)
+        header = group.row(align=True)
+        header.prop(settings, prop_name, text=title, emboss=False,
+                    icon="TRIA_DOWN" if opened else "TRIA_RIGHT")
+        header.label(text="", icon=icon)
+        body = group.column(align=True) if opened else None
+        return body, opened
 
     def draw(self, context):
         layout = self.layout
@@ -3894,62 +3958,65 @@ class FLATFAB_PT_main(Panel):
         settings = scene.flatfab_settings
 
         layout.use_property_decorate = False
-        selected = {obj.name for obj in context.selected_objects
-                    if obj.type == "MESH" and not any(obj.get(k) for k in
-                    (GENERATED_TAG, SHEET_TAG, JOINT_HELPER_TAG))}
+        selected = {obj.name for obj in _selected_plates(context)}
+        matches = _pair_records(scene, selected)
         summary = layout.row()
         summary.label(text=f"选中 {len(selected)} 块板件", icon="MESH_CUBE")
-        summary.label(text=f"{len(scene.flatfab_joints)} 个连接", icon="LINKED")
+        summary.label(text=f"{len(scene.flatfab_joints)} 连接 · mm", icon="LINKED")
 
         # 1. Units / Solidify
-        box, opened = self.fold_header(layout, settings, "ui_fold_setup", "板件准备", "MOD_SOLIDIFY")
+        box, opened = self.fold_header(layout, settings, "ui_fold_setup", "01   板件准备", "MOD_SOLIDIFY")
         if opened:
             row = box.row(align=True)
-            op = row.operator("flatfab.set_scene_unit", text="毫米 (mm)")
-            op.unit = "MM"
-            op = row.operator("flatfab.set_scene_unit", text="厘米 (cm)")
-            op.unit = "CM"
-            units = scene.unit_settings
-            box.label(text=f"{units.length_unit}  ·  比例 {units.scale_length:g}", icon="INFO")
-            box.prop(settings, "solidify_thickness_mm")
-            box.prop(settings, "solidify_offset", expand=True)
-            col = box.column(align=True)
-            col.scale_y = 1.15
-            col.operator("flatfab.apply_solidify", text="添加 / 更新实体化", icon="MOD_SOLIDIFY")
-            box.separator()
+            row.operator("flatfab.set_scene_unit", text="毫米").unit = "MM"
+            row.operator("flatfab.set_scene_unit", text="厘米").unit = "CM"
+            row.prop(settings, "solidify_offset", expand=True)
             row = box.row(align=True)
-            row.prop(settings, "bevel_mm", text="倒角 (mm)")
+            row.prop(settings, "solidify_thickness_mm", text="板厚")
+            row.operator("flatfab.apply_solidify", text="实体化", icon="MOD_SOLIDIFY")
+            row = box.row(align=True)
+            row.prop(settings, "bevel_mm", text="倒角")
             row.operator("flatfab.bevel", text="更新倒角", icon="MOD_BEVEL")
 
         # 2. Parametric joints
-        box, opened = self.fold_header(layout, settings, "ui_fold_joints", "参数化连接", "MOD_BOOLEAN")
+        box, opened = self.fold_header(layout, settings, "ui_fold_joints", "02   参数化连接", "MOD_BOOLEAN")
         if opened:
-            box.prop(settings, "joint_type", text="连接方式")
+            row = box.row(align=True)
+            row.prop(settings, "joint_type", text="")
+            current = next((r for r in matches if r.joint_type == settings.joint_type), None)
+            if current:
+                row.operator("flatfab.load_joint_params", text="重载", icon="FILE_REFRESH").joint_id = current.joint_id
+            if len(matches) > 1 or (matches and not current):
+                row = box.row(align=True)
+                row.label(text="载入")
+                for r in matches:
+                    label = settings.bl_rna.properties["joint_type"].enum_items[r.joint_type].name
+                    row.operator("flatfab.load_joint_params", text=label).joint_id = r.joint_id
             if settings.joint_type != "H_CLASP":
-                fields = box.column(align=True)
-                fields.prop(settings, "joint_tolerance_mm")
-                fields.prop(settings, "joint_tolerance_width_only")
-                row = fields.row(align=True)
+                row = box.row(align=True)
+                row.prop(settings, "joint_tolerance_mm", text="公差")
+                row.prop(settings, "joint_tolerance_width_only", text="仅宽度")
+                row = box.row(align=True)
                 row.prop(settings, "joint_round_slots")
                 if settings.joint_round_slots:
-                    row.prop(settings, "joint_radius_mm")
+                    row.prop(settings, "joint_radius_mm", text="半径")
             if settings.joint_type == "EDGE_INSERT":
-                box.prop(settings, "joint_extension_mm")
-
-            if settings.joint_type == "EDGE_INSERT":
-                box.prop(settings, "joint_allow_boundary_insert")
-                box.separator()
-                box.prop(settings, "joint_tooth_mode", expand=True)
+                row = box.row(align=True)
+                row.prop(settings, "joint_extension_mm", text="伸出")
+                row.prop(settings, "joint_allow_boundary_insert", text="允许贴边")
+                box.separator(factor=0.4)
+                box.row(align=True).prop(settings, "joint_tooth_mode", expand=True)
                 if settings.joint_tooth_mode == "AVERAGE":
-                    box.prop(settings, "joint_average_input", expand=True)
+                    row = box.row(align=True)
+                    row.prop(settings, "joint_average_input", text="")
                     if settings.joint_average_input == "COUNT":
-                        box.prop(settings, "joint_tooth_count")
+                        row.prop(settings, "joint_tooth_count", text="齿数")
                     else:
-                        box.prop(settings, "joint_tooth_width_mm", text="目标齿宽 (mm)")
+                        row.prop(settings, "joint_tooth_width_mm", text="齿宽")
                 elif settings.joint_tooth_mode == "POINT":
                     row = box.row(align=True)
-                    row.prop(settings, "joint_tooth_count")
-                    row.prop(settings, "joint_tooth_width_mm")
+                    row.prop(settings, "joint_tooth_count", text="齿数")
+                    row.prop(settings, "joint_tooth_width_mm", text="齿宽")
                     box.prop(settings, "joint_point_edge_distance_mm")
                 else:
                     for i, marker in enumerate(settings.joint_markers):
@@ -3969,19 +4036,20 @@ class FLATFAB_PT_main(Panel):
                 box.separator()
                 row = box.row(align=True)
                 row.prop(settings, "joint_tooth_count", text="齿对数")
-                row.prop(settings, "joint_edge_depth_mm")
-                box.prop(settings, "joint_edge_wedge")
+                row.prop(settings, "joint_edge_depth_mm", text="齿深")
+                row = box.row(align=True)
+                row.prop(settings, "joint_edge_wedge")
                 if settings.joint_edge_wedge:
-                    box.prop(settings, "joint_edge_wedge_ratio")
+                    row.prop(settings, "joint_edge_wedge_ratio")
 
             elif settings.joint_type == "H_CLASP":
                 box.separator()
                 row = box.row(align=True)
-                row.prop(settings, "joint_h_tongue_length_mm")
-                row.prop(settings, "joint_h_total_length_mm")
+                row.prop(settings, "joint_h_tongue_length_mm", text="舌长")
+                row.prop(settings, "joint_h_total_length_mm", text="总长")
                 row = box.row(align=True)
-                row.prop(settings, "joint_h_count")
-                row.prop(settings, "joint_h_chamfer_mm")
+                row.prop(settings, "joint_h_count", text="扣数")
+                row.prop(settings, "joint_h_chamfer_mm", text="倒角")
                 box.prop(settings, "joint_h_reverse")
 
             else:
@@ -3994,22 +4062,18 @@ class FLATFAB_PT_main(Panel):
             if settings.ui_detection:
                 box.prop(settings, "joint_detect_tolerance_mm")
                 box.prop(settings, "joint_angle_tolerance_deg")
-            exists = any(r.joint_type == settings.joint_type and
-                         {r.object_a, r.object_b} == selected for r in scene.flatfab_joints)
-            action = box.row()
-            action.scale_y = 1.35
+            row = box.row(align=True)
+            action = row.row(align=True)
             action.enabled = len(selected) == 2
-            action.operator("flatfab.create_joint", text="更新参数化连接" if exists else "生成参数化连接",
-                            icon="FILE_REFRESH" if exists else "MOD_BOOLEAN")
+            action.operator("flatfab.create_joint", text="更新连接" if current else "生成连接",
+                            icon="FILE_REFRESH" if current else "MOD_BOOLEAN")
             if settings.joint_type == "EDGE_INSERT":
-                batch = box.row()
+                batch = row.row(align=True)
                 batch.enabled = len(selected) >= 2
-                batch.operator("flatfab.create_edge_insert_batch", text="批量生成 / 更新边插", icon="AUTOMERGE_ON")
-            if len(selected) != 2 and (settings.joint_type != "EDGE_INSERT" or len(selected) < 2):
-                box.label(text="请选择两块原始板件", icon="INFO")
+                batch.operator("flatfab.create_edge_insert_batch", text="批量边插", icon="AUTOMERGE_ON")
 
             if scene.flatfab_joints:
-                box, records_open = self.fold_header(layout, settings, "ui_fold_joint_records",
+                box, records_open = self.fold_header(box, settings, "ui_fold_joint_records",
                                                       f"连接记录  ({len(scene.flatfab_joints)})", "LINKED")
                 if records_open:
                     for record in scene.flatfab_joints:
@@ -4032,25 +4096,24 @@ class FLATFAB_PT_main(Panel):
                     box.operator("flatfab.delete_all_joints", text="删除全部连接定义", icon="TRASH")
 
         # 3. Flatten
-        box, opened = self.fold_header(layout, settings, "ui_fold_flatten", "展平 · 1:1", "MODIFIER")
+        box, opened = self.fold_header(layout, settings, "ui_fold_flatten", "03   展平 · 1:1", "MODIFIER")
         if opened:
 
             box.prop(settings, "projection_mode")
-            row = box.row(align=True); row.prop(settings, "angle_tolerance"); row.prop(settings, "plane_tolerance_mm")
-            box.prop(settings, "use_modifiers")
-            box.prop(settings, "long_side_horizontal")
+            row = box.row(align=True); row.prop(settings, "angle_tolerance", text="角差 °"); row.prop(settings, "plane_tolerance_mm", text="面差")
+            row = box.row(align=True)
+            row.prop(settings, "use_modifiers", text="含修改器")
+            row.prop(settings, "long_side_horizontal", text="长边水平")
             box.prop(settings, "clear_before_build")
             action = box.row()
-            action.scale_y = 1.25
             action.operator("flatfab.flatten_selected", text="展平选中板件", icon="MODIFIER")
 
         # 4. Transform / lock
-        box, opened = self.fold_header(layout, settings, "ui_fold_transform", "旋转、镜像与锁组", "ORIENTATION_GLOBAL")
+        box, opened = self.fold_header(layout, settings, "ui_fold_transform", "04   旋转、镜像与锁组", "ORIENTATION_GLOBAL")
         if opened:
             row = box.row(align=True)
             op=row.operator("flatfab.rotate_selected_90", text="+90°"); op.direction="CCW"
             op=row.operator("flatfab.rotate_selected_90", text="-90°"); op.direction="CW"
-            row = box.row(align=True)
             op=row.operator("flatfab.mirror_selected", text="镜像 X"); op.axis="X"
             op=row.operator("flatfab.mirror_selected", text="镜像 Y"); op.axis="Y"
             box.separator()
@@ -4063,7 +4126,7 @@ class FLATFAB_PT_main(Panel):
                 box.operator("flatfab.clear_lock_group", text="解除手动锁组")
 
         # 5. Layout
-        box, opened = self.fold_header(layout, settings, "ui_fold_layout", "板材排版", "MESH_GRID")
+        box, opened = self.fold_header(layout, settings, "ui_fold_layout", "05   板材排版", "MESH_GRID")
         if opened:
             row=box.row(align=True)
             row.operator("flatfab.repack_preserve", text="保留方向", icon="CON_LOCLIKE")
@@ -4076,8 +4139,9 @@ class FLATFAB_PT_main(Panel):
                 box.operator("flatfab.update_sheet", icon="MESH_GRID")
             else:
                 box.prop(settings,"row_width_mm")
-            box.prop(settings,"gap_mm")
-            box.prop(settings,"square_packing")
+            row = box.row(align=True)
+            row.prop(settings,"gap_mm", text="间距")
+            row.prop(settings,"square_packing", text="方形拼板")
             if settings.square_packing:
                 box.label(text="方形拼板会自动估算接近 1:1 的行宽", icon="INFO")
             box.prop(settings,"sort_mode")
@@ -4090,9 +4154,9 @@ class FLATFAB_PT_main(Panel):
                     box.label(text=f"当前布局：{len(objs)} 件 / {bounds[2]-bounds[0]:.1f} × {bounds[3]-bounds[1]:.1f} mm")
 
         # 6. Export
-        box, opened = self.fold_header(layout, settings, "ui_fold_export", "导出刀线", "EXPORT")
+        box, opened = self.fold_header(layout, settings, "ui_fold_export", "06   导出刀线", "EXPORT")
         if opened:
-            box.prop(settings,"export_format", expand=True)
+            box.row(align=True).prop(settings,"export_format", expand=True)
             box.prop(settings,"export_scope")
             box.prop(settings,"export_page_mode")
             if settings.export_page_mode == "SHEET":
@@ -4101,31 +4165,33 @@ class FLATFAB_PT_main(Panel):
             else:
                 box.prop(settings,"export_margin_mm")
             box.prop(settings,"export_line_width_mm")
-            box.prop(settings,"export_sheet_border")
-            box.prop(settings,"export_labels")
+            row = box.row(align=True)
+            row.prop(settings,"export_sheet_border", text="板材边框")
+            row.prop(settings,"export_labels", text="板件名称")
             if settings.export_labels:
                 box.prop(settings,"label_size_mm")
                 if settings.export_format == "PDF":
                     box.label(text="PDF 中文标签可能缺字", icon="INFO")
-            col=box.column(align=True); col.scale_y=1.2; col.operator("flatfab.export_layout", icon="EXPORT")
+            col=box.column(align=True); col.operator("flatfab.export_layout", icon="EXPORT")
 
         # 7. UV
-        box, opened = self.fold_header(layout, settings, "ui_fold_uv", "UV 同步", "UV_DATA")
+        box, opened = self.fold_header(layout, settings, "ui_fold_uv", "07   UV 同步", "UV_DATA")
         if opened:
             box.label(text=f"UV 图层：{UV_MAP_NAME}")
             box.label(text="按完整导出画布映射，请保留画布尺寸", icon="INFO")
-            col=box.column(align=True); col.scale_y=1.2; col.operator("flatfab.update_uv", icon="UV_DATA")
+            col=box.column(align=True); col.operator("flatfab.update_uv", icon="UV_DATA")
 
         # 8. Manage
-        box, opened = self.fold_header(layout, settings, "ui_fold_manage", "输出管理", "OUTLINER_COLLECTION")
+        box, opened = self.fold_header(layout, settings, "ui_fold_manage", "08   输出管理", "OUTLINER_COLLECTION")
         if opened:
             box.prop(settings,"output_collection")
             box.prop(settings,"prefix")
             box.operator("flatfab.clear_layout", icon="TRASH")
 
         if scene.flatfab_last_result:
-            info = layout.box()
-            info.label(text="最近操作", icon="INFO")
+            info, opened = self.fold_header(layout, settings, "ui_results", "最近操作", "INFO")
+            if not opened:
+                return
             width = max(12, int(context.region.width / (15 * context.preferences.system.ui_scale)) - 3)
             text = scene.flatfab_last_result
             for start in range(0, len(text), width):
@@ -4173,9 +4239,17 @@ def register():
     bpy.types.Scene.flatfab_settings = PointerProperty(type=FLATFAB_PG_Settings)
     bpy.types.Scene.flatfab_joints = CollectionProperty(type=FLATFAB_PG_JointRecord)
     bpy.types.Scene.flatfab_last_result = StringProperty(default="")
+    if not bpy.app.background:
+        bpy.app.handlers.load_post.append(_reset_selection)
+        bpy.app.timers.register(_watch_selection, first_interval=0.1, persistent=True)
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_watch_selection):
+        bpy.app.timers.unregister(_watch_selection)
+    if _reset_selection in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_reset_selection)
+    _reset_selection(None)
     if hasattr(bpy.types.Scene, "flatfab_last_result"):
         del bpy.types.Scene.flatfab_last_result
     if hasattr(bpy.types.Scene, "flatfab_joints"):

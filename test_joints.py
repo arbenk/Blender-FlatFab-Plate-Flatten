@@ -84,6 +84,19 @@ for scenario in ['CROSS', 'THROUGH', 'SYMMETRIC', 'H_CLASP', 'EDGE_CONNECT']:
     p.joint_round_slots = True
     p.joint_tolerance_mm = 0.5
     f.create_joint()
+    expected = m.joint_params_from_settings(p)
+    b.select_set(False)
+    m._sync_selection(bpy.context)
+    p.joint_type = 'EDGE_INSERT'
+    p.joint_tolerance_mm = 0
+    p.joint_round_slots = False
+    b.select_set(True)
+    m._sync_selection(bpy.context)
+    assert p.joint_type == kind and m.joint_params_from_settings(p) == expected
+    p.joint_tolerance_mm = 0.7
+    m._sync_selection(bpy.context)
+    assert abs(p.joint_tolerance_mm - 0.7) < 0.001
+    p.joint_tolerance_mm = 0.5
     changed = signature()
     assert changed != first and changed != raw
     assert len(s.flatfab_joints) == 1
