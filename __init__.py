@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 2)
+ADDON_VERSION = (2, 1, 3)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2210,6 +2210,66 @@ def _sheet_report(scene, objects):
     return pages
 
 
+PART_CODE = "flatfab_part_code"
+
+
+def _number_parts(objects, prefix):
+    prefix = prefix.strip() or "P"
+    if len(prefix) > 16 or not all(c.isalnum() or c in "-_" for c in prefix):
+        raise RuntimeError("前缀请用 1–16 个字母、汉字、数字、横线或下划线")
+    sources = {_source(o) for o in objects}
+    if None in sources or len(sources) != len(objects):
+        raise RuntimeError("请先修复缺失或重复的源板件")
+    if any(o.library for o in sources):
+        raise RuntimeError("请先将链接的板件本地化")
+    used = {str(o.get(PART_CODE)) for o in bpy.data.objects if o not in sources and o.get(PART_CODE)}
+    pending = []
+    for obj in sorted(sources, key=lambda o:o.name.casefold()):
+        code = obj.get(PART_CODE,"")
+        if re.fullmatch(re.escape(prefix)+r"[0-9]{3,}",code) and code not in used:
+            used.add(code)
+        else:
+            pending.append(obj)
+    counter = 1
+    for obj in pending:
+        while f"{prefix}{counter:03d}" in used:
+            counter += 1
+        obj[PART_CODE] = f"{prefix}{counter:03d}"
+        used.add(obj[PART_CODE])
+    return len(pending)
+
+
+class FLATFAB_OT_number(Operator):
+    bl_idname = "flatfab.number"
+    bl_label = "自动编号"
+    bl_options = {"UNDO"}
+    bl_description = "为所有展平件的源板件分配唯一编号，保留同前缀的有效编号，不修改物体名"
+
+    def execute(self,context):
+        p = context.scene.flatfab_settings
+        col = bpy.data.collections.get(p.output_collection)
+        objects = generated_objects(col) if col else []
+        if not objects:
+            self.report({"WARNING"}, "请先展平")
+            return {"CANCELLED"}
+        try:
+            count = _number_parts(objects,p.number_prefix)
+        except RuntimeError as exc:
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        context.scene.flatfab_last_result = " / ".join(f"{_source(o)[PART_CODE]} {_source(o).name}" for o in objects)
+        self.report({"INFO"}, f"{len(objects)} 件，更新 {count} 个编号")
+        return {"FINISHED"}
+
+
+def _part_label(part, settings):
+    code = part.get("code","")
+    if not code or settings.label_mode == "NAME":
+        return part["source"]
+    return code if settings.label_mode == "CODE" else code+" "+part["source"]
+
+
+
 class FLATFAB_OT_utilization(Operator):
     bl_idname = "flatfab.utilization"
     bl_label = "计算材料利用率"
@@ -2783,6 +2843,7 @@ def export_object_data(scene, objects):
         data.append(
             {
                 "name": obj.name,
+                "code": _source(obj).get(PART_CODE,"") if _source(obj) else "",
                 "source": _source_name(obj),
                 "chains": chains,
                 "bbox": (min_x, min_y, max_x, max_y),
@@ -3041,7 +3102,7 @@ def export_svg(filepath, settings, object_data, page):
         for d in object_data:
             cx = d["center"][0] + page["offset_x"]
             cy = height - (d["center"][1] + page["offset_y"])
-            label = html.escape(d["source"])
+            label = html.escape(_part_label(d, settings))
             lines.append(f'    <text x="{cx:.6f}" y="{cy:.6f}">{label}</text>')
         lines.append("  </g>")
 
@@ -3100,7 +3161,7 @@ def export_dxf(filepath, settings, object_data, page):
             cy = d["center"][1] + page["offset_y"]
             # DXF R2000 TEXT codepages vary by reader. Keep UTF-8 source string;
             # modern readers usually preserve it, while laser software may ignore text.
-            txt = d["source"].replace("\n", " ").replace("\r", " ")
+            txt = _part_label(d, settings).replace("\n", " ").replace("\r", " ")
             add(dxf_pair(0, "TEXT")); add(dxf_pair(100, "AcDbEntity")); add(dxf_pair(8, "ENGRAVE"))
             add(dxf_pair(100, "AcDbText")); add(dxf_pair(10, f"{cx:.6f}")); add(dxf_pair(20, f"{cy:.6f}")); add(dxf_pair(30, "0.0"))
             add(dxf_pair(40, f"{settings.label_size_mm:.6f}")); add(dxf_pair(1, txt))
@@ -3189,7 +3250,7 @@ def export_pdf(filepath, settings, object_data, page):
         for d in object_data:
             cx = mm_to_pt(d["center"][0] + page["offset_x"])
             cy = mm_to_pt(d["center"][1] + page["offset_y"])
-            txt = pdf_escape_text(d["source"])
+            txt = pdf_escape_text(_part_label(d, settings))
             content.append("BT")
             content.append(f"/F1 {font_pt:.6f} Tf")
             content.append(f"{cx:.6f} {cy:.6f} Td")
@@ -4126,6 +4187,9 @@ class FLATFAB_PG_Settings(PropertyGroup):
     show_usage: BoolProperty(name="上次统计",default=True)
     contour_nesting: BoolProperty(name="利用凹口与内孔", default=False,
                                  description="尝试按真实轮廓嵌套，复杂零件计算较慢，请复核切割顺序")
+    number_prefix: StringProperty(name="编号前缀",default="P",maxlen=16)
+    label_mode: EnumProperty(name="标注", items=(("NAME","名称",""),("CODE","编号","未编号则用名称"),
+                             ("BOTH","编号与名称","")),default="NAME")
     multi_sheet: BoolProperty(name="多张分材排版", default=False,
                               description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
@@ -5438,6 +5502,14 @@ class FLATFAB_PT_main(Panel):
             row.operator("flatfab.repack_preserve", text="保留方向", icon="CON_LOCLIKE")
             row.operator("flatfab.repack", text="自动重排", icon="FILE_REFRESH")
             box.operator("flatfab.select_layout", icon="RESTRICT_SELECT_OFF")
+            row = box.row(align=True)
+            row.prop(settings,"number_prefix", text="前缀")
+            row.operator("flatfab.number", icon="SORTALPHA")
+            active = context.active_object
+            if active and active.get(GENERATED_TAG):
+                active = _source(active)
+            if active and active.get(PART_CODE):
+                box.label(text=f"{active[PART_CODE]}   {active.name}")
             box.prop(settings, "use_sheet_size")
             if settings.use_sheet_size:
                 box.prop(settings,"multi_sheet")
@@ -5491,8 +5563,9 @@ class FLATFAB_PT_main(Panel):
             box.prop(settings,"export_line_width_mm")
             row = box.row(align=True)
             row.prop(settings,"export_sheet_border", text="板材边框")
-            row.prop(settings,"export_labels", text="板件名称")
+            row.prop(settings,"export_labels", text="零件标注")
             if settings.export_labels:
+                box.prop(settings,"label_mode")
                 box.prop(settings,"label_size_mm")
                 if settings.export_format == "PDF":
                     box.label(text="PDF 中文标签可能缺字", icon="INFO")
@@ -5548,6 +5621,7 @@ classes = (
     FLATFAB_OT_load_joint_params,
     FLATFAB_OT_apply_joint_params,
     FLATFAB_OT_flatten_selected,
+    FLATFAB_OT_number,
     FLATFAB_OT_utilization,
     FLATFAB_OT_set_stock,
     FLATFAB_OT_repack,

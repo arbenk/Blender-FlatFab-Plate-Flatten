@@ -76,3 +76,13 @@ assert f.repack()=={'FINISHED'}
 assert len(pages())==1
 assert f.preflight()=={'FINISHED'}
 print('CONTOUR PASS')
+p.number_prefix='A'
+assert f.number()=={'FINISHED'}
+assert {ell[m.PART_CODE],small[m.PART_CODE]}=={'A001','A002'}
+saved_code=small[m.PART_CODE]
+small.name="裁片"
+assert f.number()=={'FINISHED'} and small[m.PART_CODE]==saved_code
+p.export_labels=True
+p.label_mode='CODE'
+assert sorted(m._part_label(d,p) for d in m.export_object_data(s,flats()))==['A001','A002']
+print('NUMBER PASS')

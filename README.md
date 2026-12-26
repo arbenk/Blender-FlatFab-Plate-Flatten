@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.1.2**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.1.3**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -29,6 +29,10 @@
 ## 2.1.2 · 不规则轮廓排版
 
 在多张分材模式下勾选「利用凹口与内孔」再重排。算法尝试让零件进入其他零件的空白区，按轮廓校验间距，保留材料分组。采用有限候选位置搜索，不保证最优。大批复杂曲线计算较慢，嵌入内孔的零件应先加工。
+
+## 2.1.3 · 零件自动编号
+
+「板材排版」输入前缀后点「自动编号」。编号保存在源板件上，改名、原位更新和重排会保留。更换前缀后重新编号。导出区开启「零件标注」，可选名称、编号或两者；请在加工软件中确认标注位置及雕刻方式。
 
 ## 第一个项目 · 两块隔板和一块底板
 
