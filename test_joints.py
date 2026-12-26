@@ -164,6 +164,7 @@ for kind in ['CROSS','THROUGH','H_CLASP','EDGE_CONNECT','EDGE_INSERT']:
     elif kind == 'H_CLASP':
         a = panel('A', [(-60,0,0),(60,0,0),(60,60,0),(-60,60,0)])
         b = panel('B', [(-60,0,0),(60,0,0),(60,0,60),(-60,0,60)])
+        b.modifiers[0].offset = 1
     else:
         a = plate('A', (120,80,3), (0,0,0))
         b = plate('B', (120,80,3), (0,80,0)) if kind == 'EDGE_CONNECT' else plate('B', (80,3,70), (0,0,0))
@@ -177,6 +178,8 @@ for kind in ['CROSS','THROUGH','H_CLASP','EDGE_CONNECT','EDGE_INSERT']:
     for rounded in (False, True):
         p.joint_round_slots = rounded
         f.create_joint()
+        if kind == 'H_CLASP':
+            assert not m._interferences(bpy.context, [a,b])
         f.bevel()
         f.flatten_selected()
         assert len(flats()) == 2
@@ -316,3 +319,86 @@ with tempfile.TemporaryDirectory() as folder:
     assert len(p.stock_presets) == 1 and f.stock(action='LOAD') == {'FINISHED'}
     assert f.stock(action='REMOVE') == {'FINISHED'}
 print('MATERIAL PASS')
+
+# Model and flat outlines, staged synchronization and assembly collisions.
+s = bpy.data.scenes.new('Fabrication')
+bpy.context.window.scene = s
+s.unit_settings.scale_length = 0.001
+p = s.flatfab_settings
+p.output_collection = 'Outline test'
+p.export_page_mode = 'CONTENT'
+o = plate('Rounded', (100, 80, 3), (0, 0, 0))
+for radius in [2, 3, 1]:
+    p.outline_radius_mm = radius
+    o.select_set(True)
+    assert f.outline() == {'FINISHED'}
+    assert len(o.modifiers) == 1
+    assert f.flatten_selected() == {'FINISHED'}
+    bpy.context.view_layer.update()
+    data = m.export_object_data(s, m.generated_objects(bpy.data.collections[p.output_collection]))
+    c = data[0]['chains'][0]
+    assert len(c) > 40
+    assert abs(abs(m._poly_area2(c)) - (8000 - (4 - 3.14159) * radius ** 2)) < 0.1
+    bpy.ops.object.select_all(action='DESELECT')
+    o.select_set(True)
+f.outline(remove=True)
+assert not o.modifiers
+print('OUTLINE PASS')
+p.joint_lead_mm = 1.0
+a = plate('Base2', (180, 100, 3), (0, 0, -1.5))
+b = plate('B2', (60, 3, 30), (0, 25, 15))
+c = plate('C2', (60, 3, 30), (0, -25, 15))
+a.select_set(True)
+b.select_set(True)
+p.joint_extension_mm = 2
+p.joint_round_slots = True
+p.joint_tooth_count = 2
+p.export_page_mode = 'CONTENT'
+p.sync_uv = True
+p.use_kerf = True
+p.kerf_mm = 0.14
+assert f.create_edge_insert_batch() == {'FINISHED'}
+assert len(s.flatfab_joints) == 2
+assert len(b.modifiers[0].object.data.vertices) == 12
+assert f.outline() == {'FINISHED'}
+assert f.flatten_selected() == {'FINISHED'}
+f.mirror_selected(axis='X')
+f.rotate_selected_90(direction='CW')
+f.repack_preserve()
+bpy.context.view_layer.update()
+
+def layout():
+    return {o.name: o.matrix_world.copy() for o in m.generated_objects(bpy.data.collections[p.output_collection])}
+
+def ids():
+    return {r.object_a: r.joint_id for r in s.flatfab_joints}
+old = layout()
+before = ids()
+bpy.ops.object.select_all(action='DESELECT')
+b.select_set(True)
+bpy.context.view_layer.objects.active = b
+b.location.x += 10
+assert f.sync_project() == {'FINISHED'}
+print('SYNC', s.flatfab_last_result)
+assert layout() == old and ids()['B2'] != before['B2'] and (ids()['C2'] == before['C2'])
+assert bpy.context.selected_objects == [b]
+assert f.preflight() == {'FINISHED'}
+assert m.UV_MAP_NAME in b.data.uv_layers
+before = ids()
+f.sync_project()
+assert ids() == before
+b.location.x -= 10
+c.location.z += 100
+assert f.sync_project() == {'CANCELLED'}
+assert layout() == old and ids() == before
+c.location.z -= 100
+assert f.sync_project() == {'FINISHED'}
+assert not m._interferences(bpy.context, [a, b, c])
+assert f.assembly() == {'CANCELLED'}
+a.select_set(True)
+assert f.assembly() == {'FINISHED'}
+assert '重叠 0 对' in s.flatfab_last_result
+probe = plate('Probe', (10, 10, 3), (0, 0, 1))
+assert abs(m._interferences(bpy.context, [a, probe])[0][2] - 50) < 0.001
+assert not any((x.name.startswith('FlatFab_Check') for x in bpy.data.objects))
+print('COMBINED PASS')
