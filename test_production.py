@@ -86,3 +86,17 @@ p.export_labels=True
 p.label_mode='CODE'
 assert sorted(m._part_label(d,p) for d in m.export_object_data(s,flats()))==['A001','A002']
 print('NUMBER PASS')
+import tempfile, pathlib, xml.etree.ElementTree as ET
+p.split_cuts=True
+layer_sample=[{'source':'板','name':'flat','center':(10,10),'chains':[[(0,0),(20,0),(20,20),(0,20),(0,0)],[(5,5),(8,5),(8,8),(5,8),(5,5)]]}]
+with tempfile.TemporaryDirectory() as tmp:
+    path=pathlib.Path(tmp)/'check.svg'
+    page=m.compute_export_page(p,layer_sample)
+    m.export_svg(path,p,layer_sample,page)
+    groups=ET.parse(path).getroot().findall('{*}g')
+    assert [g.get('id') for g in groups][:2]==['CUT_INNER','CUT_OUTER']
+    assert groups[0].get('stroke')!=groups[1].get('stroke')
+    m.export_dxf(path,p,layer_sample,page)
+    dx=path.read_text(encoding='utf8').split('ENTITIES')[1]
+    assert dx.index('CUT_INNER')<dx.index('CUT_OUTER')
+print('LAYERS PASS')

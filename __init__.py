@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 3)
+ADDON_VERSION = (2, 1, 4)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -3053,6 +3053,27 @@ def ensure_extension(filepath, fmt):
     return filepath + ext
 
 
+def _cut_groups(data, settings):
+    if not settings.split_cuts:
+        yield "CUT", data
+        return
+    groups = {"CUT_INNER":[], "CUT_OUTER":[]}
+    for part in data:
+        depths = _contour_depths(part["chains"])
+        for layer, parity in (("CUT_INNER",1),("CUT_OUTER",0)):
+            chains = [c for c,d in zip(part["chains"],depths) if d%2 == parity]
+            if chains:
+                groups[layer].append(dict(part,chains=chains))
+    for layer, parts in groups.items():
+        if parts:
+            yield layer, parts
+
+
+def _svg_color(value):
+    return "#" + "".join(f"{round(c*255):02x}" for c in value)
+
+
+
 def export_svg(filepath, settings, object_data, page):
     width = page["width"]
     height = page["height"]
@@ -3073,25 +3094,33 @@ def export_svg(filepath, settings, object_data, page):
             f'fill="none" stroke="black" stroke-width="{stroke:.6f}" />'
         )
 
-    lines.append(
-        f'  <g id="cut" fill="none" stroke="black" stroke-width="{stroke:.6f}" '
-        'stroke-linecap="butt" stroke-linejoin="miter">'
-    )
-    for d in object_data:
-        safe_id = html.escape(clean_name(d["name"]), quote=True)
-        lines.append(f'    <g id="{safe_id}" data-source="{html.escape(d["source"], quote=True)}">')
-        for chain in d["chains"]:
-            tchain = transformed_chain(chain, page)
-            if not tchain:
-                continue
-            cmd = [f"M {tchain[0][0]:.6f},{height - tchain[0][1]:.6f}"]
-            for x, y in tchain[1:]:
-                cmd.append(f"L {x:.6f},{height - y:.6f}")
-            if len(tchain) > 2 and tchain[0] == tchain[-1]:
-                cmd.append("Z")
-            lines.append(f'      <path d="{" ".join(cmd)}" />')
-        lines.append("    </g>")
-    lines.append("  </g>")
+    for layer, parts in _cut_groups(object_data,settings):
+        color = "black"
+        pen = stroke
+        if settings.split_cuts:
+            color = _svg_color(settings.inner_color if layer == "CUT_INNER" else settings.outer_color)
+            if layer == "CUT_INNER":
+                pen = settings.inner_width
+        group = layer if settings.split_cuts else "cut"
+        lines.append(f'  <g id="{group}" fill="none" stroke="{color}" stroke-width="{pen:.6f}" '
+                     'stroke-linecap="butt" stroke-linejoin="miter">')
+        for d in parts:
+            safe_id = html.escape(clean_name(d["name"]), quote=True)
+            if settings.split_cuts:
+                safe_id = layer + "_" + safe_id
+            lines.append(f'    <g id="{safe_id}" data-source="{html.escape(d["source"], quote=True)}">')
+            for chain in d["chains"]:
+                tchain = transformed_chain(chain, page)
+                if not tchain:
+                    continue
+                cmd = [f"M {tchain[0][0]:.6f},{height - tchain[0][1]:.6f}"]
+                for x, y in tchain[1:]:
+                    cmd.append(f"L {x:.6f},{height - y:.6f}")
+                if len(tchain) > 2 and tchain[0] == tchain[-1]:
+                    cmd.append("Z")
+                lines.append(f'      <path d="{" ".join(cmd)}" />')
+            lines.append("    </g>")
+        lines.append("  </g>")
 
     if settings.export_labels:
         font_size = settings.label_size_mm
@@ -3125,8 +3154,14 @@ def export_dxf(filepath, settings, object_data, page):
     add(dxf_pair(0, "ENDSEC"))
 
     add(dxf_pair(0, "SECTION")); add(dxf_pair(2, "TABLES"))
-    add(dxf_pair(0, "TABLE")); add(dxf_pair(2, "LAYER")); add(dxf_pair(70, 4))
-    for layer_name, color in (("0", 7), ("CUT", 7), ("ENGRAVE", 3), ("SHEET", 8)):
+    layers = [("0",7),("ENGRAVE",3),("SHEET",8)]
+    if settings.split_cuts:
+        layers.extend([("CUT_INNER",settings.inner_aci),("CUT_OUTER",settings.outer_aci),
+                       ("MARK",4),("SCORE",5),("GUIDE",9)])
+    else:
+        layers.append(("CUT",7))
+    add(dxf_pair(0, "TABLE")); add(dxf_pair(2, "LAYER")); add(dxf_pair(70, len(layers)))
+    for layer_name, color in layers:
         add(dxf_pair(0, "LAYER"))
         add(dxf_pair(100, "AcDbSymbolTableRecord"))
         add(dxf_pair(100, "AcDbLayerTableRecord"))
@@ -3147,9 +3182,10 @@ def export_dxf(filepath, settings, object_data, page):
         for x, y in pts:
             add(dxf_pair(10, f"{x:.6f}")); add(dxf_pair(20, f"{y:.6f}"))
 
-    for d in object_data:
-        for chain in d["chains"]:
-            polyline("CUT", chain)
+    for layer, parts in _cut_groups(object_data, settings):
+        for d in parts:
+            for chain in d["chains"]:
+                polyline(layer, chain)
 
     if settings.export_sheet_border:
         w, h = page["width"], page["height"]
@@ -4190,6 +4226,12 @@ class FLATFAB_PG_Settings(PropertyGroup):
     number_prefix: StringProperty(name="编号前缀",default="P",maxlen=16)
     label_mode: EnumProperty(name="标注", items=(("NAME","名称",""),("CODE","编号","未编号则用名称"),
                              ("BOTH","编号与名称","")),default="NAME")
+    split_cuts: BoolProperty(name="分层切割",default=False)
+    inner_color: bpy.props.FloatVectorProperty(name="内孔颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0.4,1))
+    outer_color: bpy.props.FloatVectorProperty(name="外框颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.95,0.1,0))
+    inner_width: FloatProperty(name="内孔线宽",default=0.1,min=0.001,precision=3)
+    inner_aci: IntProperty(name="内孔色号",min=1,max=255,default=5)
+    outer_aci: IntProperty(name="外框色号",min=1,max=255,default=1)
     multi_sheet: BoolProperty(name="多张分材排版", default=False,
                               description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
@@ -5560,6 +5602,17 @@ class FLATFAB_PT_main(Panel):
                 box.label(text="保留当前 XY 坐标", icon="INFO")
             else:
                 box.prop(settings,"export_margin_mm")
+            if settings.export_format in {"SVG","DXF"}:
+                box.prop(settings,"split_cuts")
+                if settings.split_cuts:
+                    row = box.row(align=True)
+                    if settings.export_format == "SVG":
+                        row.prop(settings,"inner_color",text="内")
+                        row.prop(settings,"outer_color",text="外")
+                        box.prop(settings,"inner_width")
+                    else:
+                        row.prop(settings,"inner_aci",text="内色号")
+                        row.prop(settings,"outer_aci",text="外色号")
             box.prop(settings,"export_line_width_mm")
             row = box.row(align=True)
             row.prop(settings,"export_sheet_border", text="板材边框")
