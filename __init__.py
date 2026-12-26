@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 5)
+ADDON_VERSION = (2, 1, 6)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2330,6 +2330,50 @@ class FLATFAB_OT_bom(Operator,ExportHelper):
             self.report({"ERROR"},str(exc)[:240])
             return {"CANCELLED"}
         self.report({"INFO"}, f"已导出 {len(objects)} 件材料清单")
+        return {"FINISHED"}
+
+
+
+class FLATFAB_OT_batch_export(Operator,ExportHelper):
+    bl_idname = "flatfab.batch_export"
+    bl_label = "分张导出 ZIP"
+    bl_description = "按当前格式逐张导出，每张使用原材料宽高和独立原点，附 CSV 清单"
+    filename_ext = ".zip"
+    filter_glob: StringProperty(default="*.zip",options={"HIDDEN"})
+
+    def execute(self,context):
+        import tempfile
+        import zipfile
+        from pathlib import Path
+        scene = context.scene
+        p = scene.flatfab_settings
+        try:
+            context.view_layer.update()
+            objects = _export_targets(context)
+            _sheet_report(scene,objects)
+            pages = _pages(scene,objects,_manufacturing_data(scene,objects))
+            fmt = p.export_format
+            export = {"SVG":export_svg,"DXF":export_dxf,"PDF":export_pdf}[fmt]
+            target = Path(bpy.path.ensure_ext(self.filepath,".zip"))
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                archive = Path(tmp)/"job.zip"
+                with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_DEFLATED) as job:
+                    job.writestr("BOM.csv",_bill(scene,objects))
+                    for index, item in sorted(pages.items()):
+                        material,thick = item["stock"]
+                        stock = clean_name(material).strip(" .")[:48] or "stock"
+                        name = f"S{index+1:03d}_{stock}_{thick:g}mm.{fmt.lower()}"
+                        page = {"width":p.sheet_width_mm,"height":p.sheet_height_mm,
+                                "offset_x":-index*_pitch(p),"offset_y":0.0,"overflow":False}
+                        file = Path(tmp)/name
+                        export(str(file),p,item["parts"],page)
+                        job.write(file,name)
+                os.replace(archive,target)
+        except Exception as exc:
+            self.report({"ERROR"},str(exc)[:240])
+            return {"CANCELLED"}
+        scene.flatfab_last_result = f"已导出 {len(pages)} 张 {fmt} 及 BOM，共 {len(objects)} 件"
+        self.report({"INFO"},scene.flatfab_last_result)
         return {"FINISHED"}
 
 
@@ -5685,7 +5729,9 @@ class FLATFAB_PT_main(Panel):
             row = box.row(align=True)
             row.operator("flatfab.preflight", text="检查刀线", icon="CHECKMARK")
             row.operator("flatfab.bom", text="BOM")
-            row.operator("flatfab.export_layout", text="导出", icon="EXPORT")
+            row.operator("flatfab.export_layout", text="总览" if _multi(settings) else "导出", icon="EXPORT")
+            if settings.use_sheet_size:
+                box.operator("flatfab.batch_export",icon="PACKAGE")
 
         # 7. UV
         box, opened = self.fold_header(layout, settings, "ui_fold_uv", "07   UV 同步", "UV_DATA")
@@ -5736,6 +5782,7 @@ classes = (
     FLATFAB_OT_apply_joint_params,
     FLATFAB_OT_flatten_selected,
     FLATFAB_OT_number,
+    FLATFAB_OT_batch_export,
     FLATFAB_OT_bom,
     FLATFAB_OT_utilization,
     FLATFAB_OT_set_stock,

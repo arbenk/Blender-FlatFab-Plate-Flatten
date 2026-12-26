@@ -109,3 +109,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert abs(sum(float(r[8]) for r in rows[1:])-3525)<.01
     assert m._csv_text('=SUM(A1)')=="'=SUM(A1)"
 print('BOM PASS')
+p.contour_nesting=False
+f.repack()
+assert len(pages())==2
+with tempfile.TemporaryDirectory() as tmp:
+    for fmt in ['SVG','DXF','PDF']:
+        p.export_format=fmt
+        file=pathlib.Path(tmp)/'job.zip'
+        assert f.batch_export(filepath=str(file))=={'FINISHED'}
+        with zipfile.ZipFile(file) as job:
+            assert job.testzip() is None and 'BOM.csv' in job.namelist()
+            names=[n for n in job.namelist() if n.endswith('.'+fmt.lower())]
+            assert len(names)==2
+            for name in names:
+                raw=job.read(name)
+                if fmt=='SVG':
+                    root=ET.fromstring(raw)
+                    assert float(root.get('width')[:-2])==100
+                    pts=[float(x) for el in root.iter('{http://www.w3.org/2000/svg}path') for x in m.re.findall(r'[-0-9.]+(?=,)',el.get('d'))]
+                    assert min(pts)>4.9 and max(pts)<95.1
+                if fmt=='DXF':
+                    assert b'CUT_OUTER' in raw
+                if fmt=='PDF':
+                    assert raw.startswith(b'%PDF')
+print('BATCH PASS')

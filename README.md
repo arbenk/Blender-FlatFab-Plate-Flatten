@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.1.5**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.1.6**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -41,6 +41,10 @@ SVG 和 DXF 可开启「分层切割」，先输出 CUT_INNER 内孔，再输出
 ## 2.1.5 · BOM 材料清单
 
 在「导出刀线」点「BOM」生成 UTF-8 CSV，每个展平件一行，包含板张、编号、名称、材料、厚度、展平尺寸、数量、净面积、刀路长度、内孔数和连接数。选择范围支持原板或展平件。请先自动编号，刀路长度按当前切缝设置计算。
+
+## 2.1.6 · 批量分类导出
+
+启用「按板材尺寸排版」后在导出区点「分张导出 ZIP」，按当前格式每张生成一份 SVG、DXF 或 PDF，包内含 BOM.csv。每张使用独立原点，文件名含张号、材料与板厚。普通「总览」用于整版 UV，不用于逐张加工。
 
 ## 第一个项目 · 两块隔板和一块底板
 
