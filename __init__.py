@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (1, 8, 2)
+ADDON_VERSION = (1, 9, 0)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1095,7 +1095,33 @@ def _make_helper_mesh(scene, joint_id, target, operation, name, verts, faces):
     return obj
 
 
-def _make_box_helper(scene, joint_id, target, operation, name, center, ax, ay, az, dims):
+def _slot_radius(scene, params):
+    return mm_to_bu(scene, params.get("radius_mm", 1.5)) if params.get("round_slots") else 0.0
+
+
+def _round_corners(poly, radius):
+    # Convex rectangular and dovetail cutters. Adjacent arcs can share an endpoint.
+    result = []
+    for i, point in enumerate(poly):
+        u, v = poly[i-1] - point, poly[(i+1) % len(poly)] - point
+        limit = min(u.length, v.length) * 0.5
+        u.normalize()
+        v.normalize()
+        half = u.angle(v) * 0.5
+        tangent = min(limit, radius / math.tan(half))
+        center = point + (u + v).normalized() * (tangent / math.cos(half))
+        start = point + u * tangent - center
+        end = point + v * tangent - center
+        for j in range(9):
+            pos = center + start.normalized().slerp(end.normalized(), j / 8) * start.length
+            if not result or (pos - result[-1]).length > limit * 1e-5:
+                result.append(pos)
+    if (result[-1] - result[0]).length <= limit * 1e-5:
+        result.pop()
+    return result
+
+
+def _make_box_helper(scene, joint_id, target, operation, name, center, ax, ay, az, dims, radius=0.0):
     ax, ay, az = ax.normalized(), ay.normalized(), az.normalized()
     if min(float(d) for d in dims) <= 1.0e-10:
         raise RuntimeError(f"连接辅助体尺寸无效：{name}")
@@ -1109,6 +1135,11 @@ def _make_box_helper(scene, joint_id, target, operation, name, center, ax, ay, a
     if frame_z.length <= 1.0e-10:
         raise RuntimeError(f"连接辅助体轴向退化：{name}")
     frame_z.normalize()
+    if radius:
+        x, y = ax * (dims[0] / 2), ay * (dims[1] / 2)
+        poly = [center-x-y, center+x-y, center+x+y, center-x+y]
+        return _make_prism_helper(scene, joint_id, target, operation, name,
+                                  poly, frame_z, dims[2], radius)
     az = frame_z
     hx, hy, hz = dims[0] * 0.5, dims[1] * 0.5, dims[2] * 0.5
     verts = []
@@ -1120,13 +1151,15 @@ def _make_box_helper(scene, joint_id, target, operation, name, center, ax, ay, a
     return _make_helper_mesh(scene, joint_id, target, operation, name, verts, faces)
 
 
-def _make_prism_helper(scene, joint_id, target, operation, name, polygon, normal, thickness):
+def _make_prism_helper(scene, joint_id, target, operation, name, polygon, normal, thickness, radius=0.0):
     if len(polygon) < 3 or thickness <= 1.0e-10:
         raise RuntimeError(f"连接棱柱尺寸无效：{name}")
     normal = normal.normalized()
     # Normalize polygon winding so the cap/side convention below is outward
     # regardless of plate normal, selection order, or contact direction.
     polygon = list(polygon)
+    if radius:
+        polygon = _round_corners(polygon, radius)
     poly_n = Vector((0.0, 0.0, 0.0))
     origin = polygon[0]
     for i in range(1, len(polygon) - 1):
@@ -1155,6 +1188,7 @@ def _add_joint_boolean(target, helper, joint_id, operation, label):
         mod[JOINT_ID_TAG] = joint_id
     except Exception:
         pass
+    _bevel_last(target)
     return mod
 
 
@@ -1175,7 +1209,10 @@ def clear_joint_geometry(joint_id):
     removed_helpers = 0
     for obj in list(bpy.data.objects):
         if obj.get(JOINT_HELPER_TAG, False) and str(obj.get(JOINT_ID_TAG, "")) == joint_id:
+            mesh = obj.data
             bpy.data.objects.remove(obj, do_unlink=True)
+            if mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
             removed_helpers += 1
     return removed_mods, removed_helpers
 
@@ -1211,7 +1248,7 @@ def _generate_edge_insert(scene, settings, record, params, a, b, fa, fb):
         center_line = start + direction * ((s0 + s1) * 0.5)
         into_slot = contact["into_b"].normalized()
         center_tooth = _project_point_to_plane(center_line, tooth_frame["n"], tooth_frame["center_d"])
-        tab_depth = slot_frame["thickness"]
+        tab_depth = slot_frame["thickness"] + mm_to_bu(scene, params.get("extension_mm", 0.0))
         tab_center = center_tooth + into_slot * (tab_depth * 0.5 - eps * 0.5)
         tab = _make_box_helper(
             scene, record.joint_id, tooth_obj, "UNION", f"FFJ_{record.joint_id[:8]}_TAB_{i:02d}",
@@ -1225,7 +1262,7 @@ def _generate_edge_insert(scene, settings, record, params, a, b, fa, fb):
         slot = _make_box_helper(
             scene, record.joint_id, slot_obj, "DIFFERENCE", f"FFJ_{record.joint_id[:8]}_SLOT_{i:02d}",
             slot_center, direction, tooth_frame["n"], into_slot,
-            (w + tol * 2.0, mate_thickness, slot_frame["thickness"] + eps * 4.0),
+            (w + tol * 2.0, mate_thickness, slot_frame["thickness"] + eps * 4.0), _slot_radius(scene, params),
         )
         _add_joint_boolean(slot_obj, slot, record.joint_id, "DIFFERENCE", f"SLOT_{i:02d}")
         created += 2
@@ -1280,14 +1317,14 @@ def _generate_cross(scene, settings, record, params, a, b, fa, fb):
                 helper = _make_box_helper(
                     scene, record.joint_id, a, "DIFFERENCE", f"FFJ_{record.joint_id[:8]}_CROSS_A_{idx:02d}_{half_index}",
                     center, d, q_a, fa["n"],
-                    (half_len + tol * 2.0, strip_a, fa["thickness"] + eps * 4.0),
+                    (half_len + tol * 2.0, strip_a, fa["thickness"] + eps * 4.0), _slot_radius(scene, params),
                 )
                 _add_joint_boolean(a, helper, record.joint_id, "DIFFERENCE", f"CROSS_A_{idx:02d}_{half_index}")
             else:
                 helper = _make_box_helper(
                     scene, record.joint_id, b, "DIFFERENCE", f"FFJ_{record.joint_id[:8]}_CROSS_B_{idx:02d}_{half_index}",
                     center, d, q_b, fb["n"],
-                    (half_len + tol * 2.0, strip_b, fb["thickness"] + eps * 4.0),
+                    (half_len + tol * 2.0, strip_b, fb["thickness"] + eps * 4.0), _slot_radius(scene, params),
                 )
                 _add_joint_boolean(b, helper, record.joint_id, "DIFFERENCE", f"CROSS_B_{idx:02d}_{half_index}")
             created += 1
@@ -1330,7 +1367,7 @@ def _generate_cross(scene, settings, record, params, a, b, fa, fb):
                     helper = _make_box_helper(
                         scene, record.joint_id, receiver, "DIFFERENCE", f"FFJ_{record.joint_id[:8]}_ENTRY_{idx:02d}",
                         center, d, q_receiver, receiver_frame["n"],
-                        ((r1 - r0) + tol * 2.0 + eps, strip, receiver_frame["thickness"] + eps * 4.0),
+                        ((r1 - r0) + tol * 2.0 + eps, strip, receiver_frame["thickness"] + eps * 4.0), _slot_radius(scene, params),
                     )
                     _add_joint_boolean(receiver, helper, record.joint_id, "DIFFERENCE", f"ENTRY_{idx:02d}")
                     created += 1
@@ -1405,7 +1442,7 @@ def _generate_edge_connect(scene, settings, record, params, a, b, fa, fb):
         cut_poly = [_project_point_to_plane(p, fr["n"], fr["center_d"]) for p in cut_poly]
         cutter = _make_prism_helper(
             scene, record.joint_id, receiver, "DIFFERENCE", f"FFJ_{record.joint_id[:8]}_{label}_SLOT",
-            cut_poly, fr["n"], fr["thickness"] + eps * 4.0,
+            cut_poly, fr["n"], fr["thickness"] + eps * 4.0, _slot_radius(scene, params),
         )
         _add_joint_boolean(receiver, cutter, record.joint_id, "DIFFERENCE", label + "_SLOT")
         created += 2
@@ -1552,7 +1589,7 @@ def _generate_through(scene, settings, record, params, a, b, fa, fb):
         helper = _make_box_helper(
             scene, record.joint_id, receiver, "DIFFERENCE", f"FFJ_{record.joint_id[:8]}_THROUGH_{i:02d}",
             center, d, q_receiver, fr["n"],
-            (length + tol * 2.0, projected_thickness, fr["thickness"] + eps * 4.0),
+            (length + tol * 2.0, projected_thickness, fr["thickness"] + eps * 4.0), _slot_radius(scene, params),
         )
         _add_joint_boolean(receiver, helper, record.joint_id, "DIFFERENCE", f"THROUGH_{i:02d}")
         created += 1
@@ -1567,6 +1604,9 @@ def _generate_through(scene, settings, record, params, a, b, fa, fb):
 
 def joint_params_from_settings(settings):
     return {
+        "round_slots": settings.joint_round_slots,
+        "radius_mm": settings.joint_radius_mm,
+        "extension_mm": settings.joint_extension_mm,
         "tolerance_mm": settings.joint_tolerance_mm,
         "tolerance_width_only": settings.joint_tolerance_width_only,
         "allow_boundary_insert": getattr(settings, "joint_allow_boundary_insert", True),
@@ -1591,7 +1631,45 @@ def joint_params_from_settings(settings):
         ],
     }
 
-def generate_joint_record(context, record):
+def _upsert(context, a, b, kind, params_json):
+    records = context.scene.flatfab_joints
+    matches = [i for i, r in enumerate(records)
+               if r.joint_type == kind and {r.object_a, r.object_b} == {a.name, b.name}]
+    record = records[matches[0]] if matches else records.add()
+    if not matches:
+        record.object_a, record.object_b = a.name, b.name
+        record.joint_type = kind
+        record.name = f"{kind}:{a.name}↔{b.name}"
+    try:
+        count, detail = generate_joint_record(context, record, params_json)
+    except Exception:
+        if not matches:
+            records.remove(len(records)-1)
+        raise
+    for i in reversed(matches[1:]):
+        clear_joint_geometry(records[i].joint_id)
+        records.remove(i)
+    return bool(matches), count, detail
+
+
+def generate_joint_record(context, record, params_json=None):
+    from types import SimpleNamespace
+    staged = SimpleNamespace(joint_id=uuid.uuid4().hex, joint_type=record.joint_type,
+                             object_a=record.object_a, object_b=record.object_b,
+                             name=record.name, params_json=params_json or record.params_json)
+    try:
+        result = _build_joint(context, staged)
+    except Exception:
+        clear_joint_geometry(staged.joint_id)
+        raise
+    if record.joint_id:
+        clear_joint_geometry(record.joint_id)
+    for key, value in vars(staged).items():
+        setattr(record, key, value)
+    return result
+
+
+def _build_joint(context, record):
     scene = context.scene
     settings = scene.flatfab_settings
     a = bpy.data.objects.get(record.object_a)
@@ -1601,7 +1679,6 @@ def generate_joint_record(context, record):
     if a.type != "MESH" or b.type != "MESH":
         raise RuntimeError("A/B 必须都是 Mesh")
 
-    clear_joint_geometry(record.joint_id)
     params = json.loads(record.params_json or "{}")
     fa = joint_plate_frame(a, scene, settings)
     fb = joint_plate_frame(b, scene, settings)
@@ -2630,6 +2707,7 @@ class FLATFAB_OT_apply_solidify(Operator):
                 added += 1
             else:
                 updated += 1
+            _bevel_last(obj)
             mod.thickness = self._local_thickness(obj, context, desired_world)
             mod.offset = offset
             if hasattr(mod, "use_even_offset"):
@@ -2646,6 +2724,43 @@ class FLATFAB_OT_apply_solidify(Operator):
         )
         self.report({"INFO"}, scene.flatfab_last_result)
         return {"FINISHED"}
+
+
+BEVEL_NAME = "FlatFab Plate Bevel"
+
+
+def _bevel_last(obj):
+    index = obj.modifiers.find(BEVEL_NAME)
+    if 0 <= index < len(obj.modifiers) - 1:
+        obj.modifiers.move(index, len(obj.modifiers) - 1)
+
+
+class FLATFAB_OT_bevel(Operator):
+    bl_idname = "flatfab.bevel"
+    bl_label = "添加 / 更新选中板件倒角"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        scene = context.scene
+        width = mm_to_bu(scene, scene.flatfab_settings.bevel_mm)
+        count = 0
+        for obj in context.selected_objects:
+            if obj.type != "MESH" or any(obj.get(k) for k in (GENERATED_TAG, JOINT_HELPER_TAG, SHEET_TAG)):
+                continue
+            scale = obj.matrix_world.to_scale()
+            if min(scale) <= 0 or max(scale) - min(scale) > max(scale) * 1e-5:
+                self.report({"WARNING"}, f"{obj.name} 请先应用缩放")
+                continue
+            mod = obj.modifiers.get(BEVEL_NAME) or obj.modifiers.new(BEVEL_NAME, "BEVEL")
+            mod.width = width / scale.x
+            mod.segments = 4
+            mod.limit_method = "ANGLE"
+            mod.use_clamp_overlap = True
+            _bevel_last(obj)
+            count += 1
+        self.report({"INFO"}, f"已更新 {count} 块板件倒角，薄板自动限制重叠")
+        return {"FINISHED"} if count else {"CANCELLED"}
+
 
 
 class FLATFAB_PG_JointMarker(PropertyGroup):
@@ -2714,7 +2829,7 @@ class FLATFAB_OT_remove_joint_marker(Operator):
 class FLATFAB_OT_create_joint(Operator):
     bl_idname = "flatfab.create_joint"
     bl_label = "生成参数化连接"
-    bl_description = "使用两个选中板件创建连接；边插和贯穿会自动判定几何角色，不依赖活动对象"
+    bl_description = "创建或更新两个选中板件的同类型连接；边插和贯穿会自动判定几何角色，不依赖活动对象"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -2733,24 +2848,14 @@ class FLATFAB_OT_create_joint(Operator):
         # Stable initial order only; role-aware generators can rewrite the
         # record after geometric detection.  Active-object order is irrelevant.
         a, b = sorted(selected, key=lambda obj: obj.name.casefold())
-        record = scene.flatfab_joints.add()
-        record.joint_id = uuid.uuid4().hex
-        record.joint_type = settings.joint_type
-        record.object_a = a.name
-        record.object_b = b.name
-        record.name = f"{settings.joint_type}:{a.name}↔{b.name}"
-        record.params_json = json.dumps(joint_params_from_settings(settings), ensure_ascii=False)
         try:
-            count, detail = generate_joint_record(context, record)
+            updated, count, detail = _upsert(context, a, b, settings.joint_type,
+                                              json.dumps(joint_params_from_settings(settings)))
         except Exception as exc:
-            clear_joint_geometry(record.joint_id)
-            index = _joint_record_index(scene, record.joint_id)
-            if index >= 0:
-                scene.flatfab_joints.remove(index)
             self.report({"ERROR"}, str(exc)[:250])
             return {"CANCELLED"}
 
-        scene.flatfab_last_result = f"已生成 {record.name}：{detail}；{count} 个连接辅助体/布尔步骤。"
+        scene.flatfab_last_result = ("已更新" if updated else "已生成") + f" {detail}，{count} 个辅助体"
         self.report({"INFO"}, scene.flatfab_last_result[:250])
         return {"FINISHED"}
 
@@ -2758,7 +2863,7 @@ class FLATFAB_OT_create_joint(Operator):
 class FLATFAB_OT_create_edge_insert_batch(Operator):
     bl_idname = "flatfab.create_edge_insert_batch"
     bl_label = "批量生成边插"
-    bl_description = "在所有选中板件中自动检测有效的边贴面组合，并批量生成边插连接"
+    bl_description = "在所有选中板件中自动检测有效的边贴面组合，并批量创建或更新边插连接"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -2774,55 +2879,34 @@ class FLATFAB_OT_create_edge_insert_batch(Operator):
             self.report({"ERROR"}, "请至少选择两个原始板件 Mesh")
             return {"CANCELLED"}
 
-        existing = {
-            frozenset((record.object_a, record.object_b))
-            for record in scene.flatfab_joints
-            if record.joint_type == "EDGE_INSERT"
-        }
+        updated = 0
         params_json = json.dumps(joint_params_from_settings(settings), ensure_ascii=False)
         created = 0
-        duplicates = 0
         unrelated = 0
         failed = []
 
         for index, a in enumerate(selected[:-1]):
             for b in selected[index + 1:]:
-                pair_key = frozenset((a.name, b.name))
-                if pair_key in existing:
-                    duplicates += 1
-                    continue
-
-                record = scene.flatfab_joints.add()
-                record.joint_id = uuid.uuid4().hex
-                record.joint_type = "EDGE_INSERT"
-                record.object_a = a.name
-                record.object_b = b.name
-                record.name = f"EDGE_INSERT:{a.name}→{b.name}"
-                record.params_json = params_json
                 try:
-                    generate_joint_record(context, record)
+                    changed, _, _ = _upsert(context, a, b, "EDGE_INSERT", params_json)
                 except Exception as exc:
-                    clear_joint_geometry(record.joint_id)
-                    record_index = _joint_record_index(scene, record.joint_id)
-                    if record_index >= 0:
-                        scene.flatfab_joints.remove(record_index)
-                    # Most rejected pairs are simply not adjacent.  Keep a
-                    # small diagnostic sample without flooding the side panel.
                     unrelated += 1
                     if len(failed) < 3:
                         failed.append(f"{a.name}/{b.name}: {str(exc)[:60]}")
                     continue
 
-                created += 1
-                existing.add(pair_key)
+                if changed:
+                    updated += 1
+                else:
+                    created += 1
 
         total_pairs = len(selected) * (len(selected) - 1) // 2
         summary = (
             f"批量边插：检查 {total_pairs} 对，新增 {created}，"
-            f"跳过重复 {duplicates}，不相邻/不符合 {unrelated}"
+            f"更新 {updated}，不相邻或失败 {unrelated}"
         )
         scene.flatfab_last_result = summary
-        if created:
+        if created or updated:
             self.report({"INFO"}, summary)
             return {"FINISHED"}
         if failed:
@@ -2947,6 +3031,9 @@ class FLATFAB_OT_load_joint_params(Operator):
         settings = context.scene.flatfab_settings
         params = json.loads(record.params_json or "{}")
         settings.joint_type = record.joint_type
+        settings.joint_round_slots = params.get("round_slots", False)
+        settings.joint_radius_mm = params.get("radius_mm", 1.5)
+        settings.joint_extension_mm = params.get("extension_mm", 0.0)
         settings.joint_tolerance_mm = float(params.get("tolerance_mm", settings.joint_tolerance_mm))
         settings.joint_tolerance_width_only = bool(params.get("tolerance_width_only", settings.joint_tolerance_width_only))
         if hasattr(settings, "joint_allow_boundary_insert"):
@@ -2992,9 +3079,9 @@ class FLATFAB_OT_apply_joint_params(Operator):
         if settings.joint_type != record.joint_type:
             self.report({"ERROR"}, "上方连接类型与该记录不同；请先点“载入”再编辑")
             return {"CANCELLED"}
-        record.params_json = json.dumps(joint_params_from_settings(settings), ensure_ascii=False)
+        params_json = json.dumps(joint_params_from_settings(settings), ensure_ascii=False)
         try:
-            _count, detail = generate_joint_record(context, record)
+            _count, detail = generate_joint_record(context, record, params_json)
         except Exception as exc:
             self.report({"ERROR"}, str(exc)[:250])
             return {"CANCELLED"}
@@ -3011,7 +3098,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
     prefix: StringProperty(name="名称前缀", default="FLAT_")
     solidify_thickness_mm: FloatProperty(
-        name="板厚 (mm)", default=5.0, min=0.001, soft_max=100.0, precision=3,
+        name="板厚 (mm)", default=3.0, min=0.001, soft_max=100.0, precision=3,
         description="添加/更新实体化修改器时使用的实际板厚",
     )
     solidify_offset: EnumProperty(
@@ -3055,7 +3142,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     use_sheet_size: BoolProperty(
         name="按板材尺寸排版",
         description="使用指定板材宽高与边距作为排版边界",
-        default=True,
+        default=False,
     )
     sheet_width_mm: FloatProperty(
         name="板材宽度 (mm)", default=600.0, min=1.0, soft_max=5000.0, precision=1
@@ -3123,13 +3210,19 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ),
         default="EDGE_INSERT",
     )
+    joint_round_slots: BoolProperty(name="插槽圆角", default=False)
+    joint_radius_mm: FloatProperty(name="半径 (mm)", default=1.5, min=0.01)
+    joint_extension_mm: FloatProperty(name="插齿额外伸出 (mm)", default=0.0, min=0.0)
+    bevel_mm: FloatProperty(name="板件倒角 (mm)", default=1.0, min=1.0, max=3.0)
     joint_tolerance_mm: FloatProperty(
-        name="公差 (mm)", default=0.2, min=0.0, soft_max=5.0, precision=3,
+        name="单侧公差 (mm)", min=0.0, soft_max=5.0, precision=3,
+        get=lambda self: self.get("joint_tolerance_mm", self.solidify_thickness_mm * 0.5),
+        set=lambda self, value: self.__setitem__("joint_tolerance_mm", value),
         description="公差只放大插槽/插孔，不改变插齿",
     )
     joint_tolerance_width_only: BoolProperty(
         name="仅宽度公差",
-        default=False,
+        default=True,
         description="启用后只放大齿宽/槽长方向，不再放大用于容纳另一块板材厚度的槽宽",
     )
     joint_allow_boundary_insert: BoolProperty(
@@ -3302,25 +3395,34 @@ class FLATFAB_OT_flatten_selected(Operator):
         if settings.clear_before_build:
             clear_generated(output_collection)
 
-        depsgraph = context.evaluated_depsgraph_get()
-        created = []
-        failed = []
-        bevels = enabled_bevel_objects(source_objects) if settings.use_modifiers else []
+        # Project nominal cutting dimensions before the edge finishing pass.
+        finishing = [mod for obj in source_objects for mod in obj.modifiers
+                     if mod.name == BEVEL_NAME and mod.type == "BEVEL" and mod.show_viewport]
+        try:
+            for mod in finishing:
+                mod.show_viewport = False
+            depsgraph = context.evaluated_depsgraph_get()
+            created = []
+            failed = []
+            bevels = enabled_bevel_objects(source_objects) if settings.use_modifiers else []
 
-        for obj in source_objects:
-            try:
-                flat_obj, _width, _height = flatten_object(
-                    obj, depsgraph, output_collection, scene, settings
-                )
-                created.append(flat_obj)
-            except Exception as exc:
-                failed.append((obj.name, str(exc)))
+            for obj in source_objects:
+                try:
+                    flat_obj, _width, _height = flatten_object(
+                        obj, depsgraph, output_collection, scene, settings
+                    )
+                    created.append(flat_obj)
+                except Exception as exc:
+                    failed.append((obj.name, str(exc)))
+
+        finally:
+            for mod in finishing:
+                mod.show_viewport = True
 
         layout_info = None
         if created:
             layout_info = arrange_objects(scene, settings, created)
-            if settings.use_sheet_size:
-                create_sheet_preview(scene, settings)
+            remove_sheet_preview(output_collection)
 
             bpy.ops.object.select_all(action="DESELECT")
             for obj in created:
@@ -3809,6 +3911,8 @@ class FLATFAB_PT_main(Panel):
             row.prop(settings, "solidify_offset", expand=True)
             col = box.column(align=True); col.scale_y = 1.15
             col.operator("flatfab.apply_solidify", text="给选中板件添加 / 更新实体化", icon="MOD_SOLIDIFY")
+            col.prop(settings, "bevel_mm")
+            col.operator("flatfab.bevel", icon="MOD_BEVEL")
             box.label(text="已有 Solidify 会直接更新；厚度按实际 mm 换算，偏移固定为 +1 / -1", icon="INFO")
 
         # 2. Parametric joints
@@ -3819,6 +3923,13 @@ class FLATFAB_PT_main(Panel):
             row = box.row(align=True)
             row.prop(settings, "joint_tolerance_mm")
             row.prop(settings, "joint_tolerance_width_only")
+            if settings.joint_type != "H_CLASP":
+                row = box.row(align=True)
+                row.prop(settings, "joint_round_slots")
+                if settings.joint_round_slots:
+                    row.prop(settings, "joint_radius_mm")
+            if settings.joint_type == "EDGE_INSERT":
+                box.prop(settings, "joint_extension_mm")
             adv = box.row(align=True)
             adv.prop(settings, "joint_detect_tolerance_mm")
             adv.prop(settings, "joint_angle_tolerance_deg")
@@ -3889,9 +4000,9 @@ class FLATFAB_PT_main(Panel):
                 box.label(text="使用多区间 polygon clipping：凹轮廓、孔洞、多个分离穿越区间会分别开槽", icon="INFO")
 
             col = box.column(align=True); col.scale_y = 1.25
-            col.operator("flatfab.create_joint", text="生成参数化连接", icon="MOD_BOOLEAN")
+            col.operator("flatfab.create_joint", text="生成 / 更新参数化连接", icon="MOD_BOOLEAN")
             if settings.joint_type == "EDGE_INSERT":
-                col.operator("flatfab.create_edge_insert_batch", text="批量生成选中板件的边插", icon="AUTOMERGE_ON")
+                col.operator("flatfab.create_edge_insert_batch", text="批量生成 / 更新选中板件的边插", icon="AUTOMERGE_ON")
 
             if len(scene.flatfab_joints):
                 box.separator()
@@ -4026,6 +4137,7 @@ class FLATFAB_PT_main(Panel):
 
 classes = (
     FLATFAB_OT_set_scene_unit,
+    FLATFAB_OT_bevel,
     FLATFAB_OT_apply_solidify,
     FLATFAB_PG_JointMarker,
     FLATFAB_PG_JointRecord,
