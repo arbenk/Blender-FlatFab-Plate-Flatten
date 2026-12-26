@@ -1,6 +1,28 @@
 # FlatFab Plate Flatten
 
-当前版本：**1.8.2**
+**1.9.3** · Blender 4.2+ · 已在 Blender 5.2.0 LTS 测试 · GPL-3.0-or-later
+
+FlatFab 将板材实体化、五种参数化连接、展平排版、SVG / DXF / PDF 刀线和整版 UV 回贴串在一起。
+
+[下载最新安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip) · [发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)
+
+## 安装与使用
+
+1. 下载 Release 附件 `flatfab_plate_flatten.zip`，无需解压。GitHub 自动生成的 Source code 压缩包用于查看源码。
+2. 在 Blender 的「编辑 → 偏好设置 → 扩展 → 从磁盘安装」选择安装包。打开 3D 视图，按 N，在「制造」中找到 FlatFab。
+3. 设定单位和板厚，选中两块原板生成连接。再次选中同一对板件会载入参数，修改后点击「更新连接」。
+4. 展平后可旋转、镜像和排版。修改模型后先重算受影响的连接，再原位更新刀线，检查通过后导出并更新 UV。
+
+**旧工程升级**　从 1.9.2 或更早版本升级时，先使用「升级旧连接 · 全部重算」，再「原位更新全部刀线」。旧记录依赖原板名称，缺失的关联需先恢复。
+
+## 1.9.3 重点变化
+
+- 修正 H 扣插和边连接的齿根刀线。插齿与槽体随板件移动和旋转，板件改名后保持关联。
+- 支持原位更新，保留已有排版。导出与 UV 更新前检查过期、开口、交叉和重复刀线。
+- 支持插齿内缩、十字插分割比例和独立厚度余量。默认板厚 3 mm，宽度方向单侧余量 1.5 mm。
+- 测试覆盖五种连接、三种导出格式及 UV。未做实体切割验证，正式加工前请复核尺寸、方向与材料配合。
+
+## 历史版本
 
 ## 1.8.2 修复
 
