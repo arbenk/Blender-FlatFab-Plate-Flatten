@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 2, 4)
+ADDON_VERSION = (2, 2, 5)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1306,15 +1306,21 @@ def _rail_joint(scene,settings,r,q,a,b,fa,fb):
     if locking:
         cut(a,"Mortise",mid+k*(h+height/2+g),(stock+2*g,t+4*eps,height+2*g))
         half = length/2
-        slope = mm_to_bu(scene,q["lock_taper"])/length
-        high = height+slope*(half-t/2)
-        low = height-slope*(half+t/2)
-        if low<=eps:
-            raise RuntimeError("楔形高差过大")
-        outline = [(-half,0),(half,0),(half,low),(-half,high)]
+        if r.joint_type=="LATCH":
+            shoulder = -(half+t/2+g)/2
+            rise = mm_to_bu(scene,q["lock_head"])
+            outline = [(-half,0),(half,0),(half,height),(shoulder,height),
+                       (shoulder,height+rise),(-half,height+rise)]
+        else:
+            slope = mm_to_bu(scene,q["lock_taper"])/length
+            high = height+slope*(half-t/2)
+            low = height-slope*(half+t/2)
+            if low<=eps:
+                raise RuntimeError("楔形高差过大")
+            outline = [(-half,0),(half,0),(half,low),(-half,high)]
         poly = [mid+n*x+k*(h+g+y) for x,y in outline]
         r.extra_geometry = _prism_geometry("锁片",poly,d,stock)
-        return 3,"锁紧插舌与独立锁片"
+        return 3,"带头可拆销" if r.joint_type=="LATCH" else "锁紧插舌与独立锁片"
     return 2,"直线滑轨"
 
 
@@ -1735,6 +1741,7 @@ def joint_params_from_settings(settings):
         "lock_length": settings.lock_length,
         "lock_taper": settings.lock_taper,
         "lock_tip": settings.lock_tip,
+        "lock_head": settings.lock_head,
         "extension_mm": settings.joint_extension_mm,
         "tolerance_mm": settings.joint_tolerance_mm,
         "fit_mm": settings.joint_fit_mm,
@@ -1978,7 +1985,7 @@ def _stage_joint(context, record, params_json=None):
     return staged, result
 
 
-EXTRA_MODES = {"WEDGE","KEY",}
+EXTRA_MODES = {"LATCH","WEDGE","KEY",}
 
 
 def _drop_insert(r):
@@ -2050,6 +2057,8 @@ def _build_joint(context, record):
     elif record.joint_type == "SLIDE":
         count, detail = _rail_joint(scene, settings, record, params, a, b, fa, fb)
     elif record.joint_type == "WEDGE":
+        count, detail = _rail_joint(scene, settings, record, params, a, b, fa, fb)
+    elif record.joint_type == "LATCH":
         count, detail = _rail_joint(scene, settings, record, params, a, b, fa, fb)
     elif record.joint_type == "THROUGH":
         count, detail = _generate_through(scene, settings, record, params, a, b, fa, fb)
@@ -4057,6 +4066,7 @@ class FLATFAB_PG_JointRecord(PropertyGroup):
             ("EDGE_CONNECT", "边连接", "两块共面板材的锯齿/楔形连接"),
             ("H_CLASP", "h 扣插", "两块垂直贴边板材生成相反朝向的 h 形互锁扣舌"),
             ("THROUGH", "贯穿", "自动判断贯穿片/接收板，并在接收板生成多区间投影槽"),
+            ("LATCH", "可拆卸连接", "可拆卸连接"),
             ("WEDGE", "楔形锁紧", "楔形锁紧"),
             ("SLIDE", "滑轨插槽", "滑轨插槽"),
             ("KEY", "独立插销", "独立插销"),
@@ -4304,6 +4314,7 @@ def _load_record(context, record):
     settings.lock_length = params.get("lock_length",24)
     settings.lock_taper = params.get("lock_taper",2)
     settings.lock_tip = params.get("lock_tip",3)
+    settings.lock_head = params.get("lock_head",3)
     settings.joint_extension_mm = params.get("extension_mm", 0.0)
     settings.joint_tolerance_mm = float(params.get("tolerance_mm", settings.joint_tolerance_mm))
     settings.joint_fit_mm = params.get("fit_mm", 0 if params.get("tolerance_width_only") else params.get("tolerance_mm", 0))
@@ -4765,6 +4776,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
             ("EDGE_CONNECT", "边连接", "A/B 共面贴边，生成锯齿或楔形拼接"),
             ("H_CLASP", "h 扣插", "两块垂直贴边板材生成互锁 h 形扣舌"),
             ("THROUGH", "贯穿", "自动判断贯穿方，并在接收板生成多区间投影槽"),
+            ("LATCH", "可拆卸连接", "可拆卸连接"),
             ("WEDGE", "楔形锁紧", "楔形锁紧"),
             ("SLIDE", "滑轨插槽", "滑轨插槽"),
             ("KEY", "独立插销", "独立插销"),
@@ -4785,6 +4797,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     lock_length: FloatProperty(name="锁片长",default=24,min=2)
     lock_taper: FloatProperty(name="高差",default=2,min=0.1)
     lock_tip: FloatProperty(name="端部留边",default=3,min=0.1)
+    lock_head: FloatProperty(name="头部加高",default=3,min=0.1)
     joint_extension_mm: FloatProperty(name="插齿额外伸出 (mm)", default=0.0, description="负值内缩，正值伸出")
     outline_radius_mm: FloatProperty(name="轮廓半径 (mm)", min=0.1, default=2, soft_max=10, precision=2)
     bevel_mm: FloatProperty(name="板件倒角 (mm)", default=1.0, min=1.0, max=3.0)
@@ -5908,7 +5921,7 @@ class FLATFAB_PT_main(Panel):
                 for r in matches:
                     label = settings.bl_rna.properties["joint_type"].enum_items[r.joint_type].name
                     row.operator("flatfab.load_joint_params", text=label).joint_id = r.joint_id
-            if settings.joint_type not in {"H_CLASP","WEDGE","SLIDE","KEY"}:
+            if settings.joint_type not in {"H_CLASP","LATCH","WEDGE","SLIDE","KEY"}:
                 row = box.row(align=True)
                 row.prop(settings, "joint_tolerance_mm", text="公差")
                 row.prop(settings, "joint_tolerance_width_only", text="仅宽度")
@@ -5972,6 +5985,18 @@ class FLATFAB_PT_main(Panel):
                 row.prop(settings,"lock_taper")
                 row = box.row(align=True)
                 row.prop(settings,"lock_tip")
+            elif settings.joint_type == "LATCH":
+                row = box.row(align=True)
+                row.prop(settings,"rail_width")
+                row.prop(settings,"pin_gap")
+                row = box.row(align=True)
+                row.prop(settings,"lock_stock")
+                row.prop(settings,"lock_length")
+                row = box.row(align=True)
+                row.prop(settings,"lock_height")
+                row.prop(settings,"lock_head")
+                row = box.row(align=True)
+                row.prop(settings,"lock_tip")
             elif settings.joint_type == "CROSS":
                 box.separator()
                 row = box.row(align=True)
@@ -6027,7 +6052,7 @@ class FLATFAB_PT_main(Panel):
                     for record in scene.flatfab_joints:
                         sub = box.box()
                         row = sub.row(align=True)
-                        type_name = {"WEDGE":"楔形锁紧","SLIDE":"滑轨插槽","KEY":"独立插销","EDGE_INSERT":"边插", "CROSS":"十字插", "EDGE_CONNECT":"边连接", "H_CLASP":"h 扣插", "THROUGH":"贯穿"}.get(record.joint_type, record.joint_type)
+                        type_name = {"LATCH":"可拆卸连接","WEDGE":"楔形锁紧","SLIDE":"滑轨插槽","KEY":"独立插销","EDGE_INSERT":"边插", "CROSS":"十字插", "EDGE_CONNECT":"边连接", "H_CLASP":"h 扣插", "THROUGH":"贯穿"}.get(record.joint_type, record.joint_type)
                         arrow = "→" if record.joint_type in {"EDGE_INSERT", "THROUGH"} else "↔"
                         row.label(text=type_name + "  " + f" {arrow} ".join(_names(record)))
                         row = sub.row(align=True)

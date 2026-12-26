@@ -243,3 +243,29 @@ assert f.flatten_selected()=={'FINISHED'}
 assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
 assert not any(obj.get('ff_accessory') for obj in s.objects)
 print('WEDGE PASS')
+s,p,a,b=trial('LATCH')
+r=s.flatfab_joints[0]
+ins=r.insert
+before=volume(ins)
+p.lock_head=5
+assert f.create_joint()=={'FINISHED'}
+assert len(s.flatfab_joints)==1 and r.insert==ins
+assert abs(volume(ins)-before)>.01
+m._require_current_joint(s,r)
+p.lock_head=1
+m._load_record(bpy.context,r)
+assert p.lock_head==5
+assert not m._interferences(bpy.context,[a,b,ins])
+saved=r.joint_id
+p.lock_stock=25
+try:
+ f.create_joint()
+except RuntimeError:
+ pass
+assert r.joint_id==saved and r.insert==ins
+m._require_current_joint(s,r)
+ins.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
+assert not any(obj.get('ff_accessory') for obj in s.objects)
+print('LATCH PASS')
