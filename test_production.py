@@ -225,3 +225,21 @@ assert f.flatten_selected()=={'FINISHED'}
 assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
 assert not any(obj.get('ff_accessory') for obj in s.objects)
 print('SLIDE PASS')
+s,p,a,b=trial('WEDGE')
+r=s.flatfab_joints[0]
+ins=r.insert
+before=volume(ins)
+p.lock_length=30
+assert f.create_joint()=={'FINISHED'}
+assert len(s.flatfab_joints)==1 and r.insert==ins
+assert abs(volume(ins)-before)>.01
+m._require_current_joint(s,r)
+p.lock_length=1
+m._load_record(bpy.context,r)
+assert p.lock_length==30
+assert not m._interferences(bpy.context,[a,b,ins])
+ins.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
+assert not any(obj.get('ff_accessory') for obj in s.objects)
+print('WEDGE PASS')

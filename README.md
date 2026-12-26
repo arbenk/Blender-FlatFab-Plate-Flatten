@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.2.3**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.2.4**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -61,6 +61,10 @@ SVG 和 DXF 可开启「分层切割」，先输出 CUT_INNER 内孔，再输出
 ## 2.2.3 · 滑轨插槽
 
 将隔板底边贴到接收板面，设置插舌宽和总行程。槽长为舌宽加行程及两侧间隙，初始位置居中。生成静态加工几何，运动范围需另行检查。
+
+## 2.2.4 · 楔形锁紧
+
+隔板贴到底板后生成穿出的插舌、横向锁孔和独立楔片。设置锁片厚度、长度、两端高差和端部留边，展平时一并选择楔片。间隙与锁紧力请按材料试切调节。
 
 ## 第一个项目 · 两块隔板和一块底板
 
