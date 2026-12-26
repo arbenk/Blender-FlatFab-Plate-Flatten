@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v3.0.0**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v3.0.1**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -30,6 +30,10 @@
 | **输出** | 设置页面与切缝、编号、加工图层、检查刀线、更新 UV、导出单图或分张 ZIP |
 
 四页顶部均可同步工程。展开「连接记录」可按板名、连接方式或编号筛选。单击记录名称会选中两块原板并载入参数。模式旁的刷新按钮可重载已保存的值。清空排版和批量删除连接需要确认。
+
+## 3.0.1 · 单页与四页工作流切换
+
+在「编辑 → 偏好设置 → 插件」搜索 FlatFab，展开插件，在「界面布局」中选择「四页工作流」或「单页工作流」。单页连续显示相同的功能组，切回四页时保留原来的标签和参数。此设置适用于所有工程。
 
 ## 第一个项目 · 两块隔板和一块底板
 

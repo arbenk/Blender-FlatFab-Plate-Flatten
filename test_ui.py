@@ -22,6 +22,10 @@ def draw(self,context):
  if context.scene.flatfab_settings.workflow=='JOINTS': seen.add(context.scene.flatfab_settings.joint_type)
 m.FLATFAB_PT_main.draw=draw
 m.register()
+addon=bpy.context.preferences.addons.new()
+addon.module=m.ADDON_ID
+prefs=addon.preferences
+assert prefs.interface_mode=="TABS"
 s=bpy.context.scene
 p=s.flatfab_settings
 assert p.solidify_thickness_mm==3 and p.joint_tolerance_mm==1.5 and p.joint_tolerance_width_only
@@ -117,6 +121,20 @@ def steps():
   p.hole_kind=hole
   area.tag_redraw()
   yield
+ expected=sections.copy()
+ sections.clear()
+ p.workflow="JOINTS"
+ p.joint_extension_mm=7
+ prefs.interface_mode="SINGLE"
+ yield
+ assert sections==expected,(sections,expected)
+ sections.clear()
+ prefs.interface_mode="TABS"
+ yield
+ assert "joint" in sections and not sections.intersection({"sheet","base","format"})
+ assert p.workflow=="JOINTS" and p.joint_extension_mm==7
+ bpy.context.preferences.addons.remove(addon)
+ print("SINGLE TO TABS PASS",flush=True)
  print('AUTO UI PASS',seen,flush=True)
 iterator=steps()
 def tick():

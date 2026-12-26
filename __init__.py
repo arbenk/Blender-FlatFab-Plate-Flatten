@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 0)
+ADDON_VERSION = (3, 0, 1)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -6564,6 +6564,34 @@ class FLATFAB_OT_focus_joint(Operator):
         return {"FINISHED"}
 
 
+ADDON_ID = __package__ or __name__
+
+
+def _redraw_workflow(self, context):
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+class FLATFAB_Preferences(bpy.types.AddonPreferences):
+    bl_idname = ADDON_ID
+
+    interface_mode: EnumProperty(
+        name="界面布局",
+        items=(
+            ("TABS", "四页工作流", "通过板件、装配、排版、输出四个标签切换"),
+            ("SINGLE", "单页工作流", "在同一个侧栏中连续显示全部功能，可逐组折叠"),
+        ),
+        default="TABS", update=_redraw_workflow,
+    )
+
+    def draw(self, context):
+        self.layout.label(text="制造侧栏 · 界面布局")
+        self.layout.row(align=True).prop(self, "interface_mode", expand=True)
+
+
+
 class FLATFAB_PT_main(Panel):
     bl_label = "FlatFab  ·  板件制造"
     bl_idname = "FLATFAB_PT_main"
@@ -6579,9 +6607,12 @@ class FLATFAB_PT_main(Panel):
         selected={obj.name for obj in _selected_plates(context)}
         collection=bpy.data.collections.get(settings.output_collection)
         flats=generated_objects(collection) if collection else []
-        tabs=layout.row(align=True)
-        tabs.scale_y=1.18
-        tabs.prop(settings,"workflow",expand=True)
+        addon = context.preferences.addons.get(ADDON_ID)
+        single = getattr(addon.preferences, "interface_mode", "TABS") == "SINGLE" if addon else False
+        if not single:
+            tabs=layout.row(align=True)
+            tabs.scale_y=1.18
+            tabs.prop(settings,"workflow",expand=True)
         row=layout.row(align=True)
         count=sum(bool(o.get(GENERATED_TAG)) and not o.get(SHEET_TAG) for o in context.selected_objects)
         selection=f"选中 {count} 件" if count and not selected else f"原板 {len(selected)}"
@@ -6591,13 +6622,13 @@ class FLATFAB_PT_main(Panel):
         row.prop(settings,"sync_uv",text="含 UV")
         if context.mode!="OBJECT":
             layout.label(text="编辑板件请切回物体模式",icon="INFO")
-        if settings.workflow=="PARTS":
+        if single or settings.workflow=="PARTS":
             self.draw_parts(context,settings)
-        elif settings.workflow=="JOINTS":
+        if single or settings.workflow=="JOINTS":
             self.draw_joints(context,settings,selected)
-        elif settings.workflow=="LAYOUT":
+        if single or settings.workflow=="LAYOUT":
             self.draw_layout(context,settings,flats)
-        else:
+        if single or settings.workflow=="OUTPUT":
             self.draw_output(context,settings,flats)
         if scene.flatfab_last_result:
             info=_section(layout,"results","最近操作","INFO")
@@ -7116,6 +7147,7 @@ classes = (
     FLATFAB_OT_clear_layout,
     FLATFAB_OT_export_layout,
     FLATFAB_OT_focus_joint,
+    FLATFAB_Preferences,
     FLATFAB_PT_main,
 )
 
