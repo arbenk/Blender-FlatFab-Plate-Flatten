@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.2.2**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.2.3**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -57,6 +57,10 @@ SVG 和 DXF 可开启「分层切割」，先输出 CUT_INNER 内孔，再输出
 ## 2.2.2 · 独立插销
 
 选两块共边等厚的共面板生成双燕尾插销。可调整腰宽、单侧嵌入深度与间隙。展平时请一并选中第三件，更新会保留其对象，删除连接也会删除配件。
+
+## 2.2.3 · 滑轨插槽
+
+将隔板底边贴到接收板面，设置插舌宽和总行程。槽长为舌宽加行程及两侧间隙，初始位置居中。生成静态加工几何，运动范围需另行检查。
 
 ## 第一个项目 · 两块隔板和一块底板
 

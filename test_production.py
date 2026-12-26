@@ -206,3 +206,22 @@ assert f.flatten_selected()=={'FINISHED'}
 assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
 assert not any(obj.get('ff_accessory') for obj in s.objects)
 print('KEY PASS')
+s,p,a,b=trial('SLIDE')
+r=s.flatfab_joints[0]
+ins=r.insert
+before=volume(a)
+p.rail_travel=12
+assert f.create_joint()=={'FINISHED'}
+assert len(s.flatfab_joints)==1 and r.insert==ins
+assert abs(volume(a)-before)>.01
+assert abs(volume(a)-(80*60*3-26.2*3.2*3))<.1
+assert not m._interferences(bpy.context,[a,b])
+m._require_current_joint(s,r)
+p.rail_travel=1
+m._load_record(bpy.context,r)
+assert p.rail_travel==12
+
+assert f.flatten_selected()=={'FINISHED'}
+assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
+assert not any(obj.get('ff_accessory') for obj in s.objects)
+print('SLIDE PASS')
