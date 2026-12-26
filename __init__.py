@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 2, 5)
+ADDON_VERSION = (2, 3, 0)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1104,6 +1104,7 @@ def _make_helper_mesh(scene, joint_id, target, operation, name, verts, faces):
     # Geometry is constructed in world coordinates. Preserve it at bind time.
     obj.parent = target
     obj.matrix_parent_inverse = target.matrix_world.inverted()
+    obj["ff_bound"] = _bound_state(obj)
     obj[JOINT_TARGET_TAG] = target.name
     obj[JOINT_OPERATION_TAG] = operation
     obj.display_type = "WIRE"
@@ -1826,6 +1827,20 @@ def _joint_matches(record, a, b, scene):
     return True
 
 
+def _bound_state(obj):
+    # Measure in parent coordinates so rigid assembly movement stays valid.
+    local = obj.matrix_parent_inverse @ obj.matrix_basis
+    return json.dumps([_mesh_stamp(obj.data), [round(x,6) for row in local for x in row]])
+
+
+def _valid_operand(mod):
+    obj = mod.object
+    return (obj and obj.type=="MESH" and mod.show_viewport and mod.solver=="EXACT"
+            and mod.operation==obj.get(JOINT_OPERATION_TAG)
+            and obj.get("ff_bound")==_bound_state(obj))
+
+
+
 def _require_current_joint(scene, r):
     a, b = _ends(r)
     if not a or not b or not r.joint_state or a.name not in scene.objects or b.name not in scene.objects:
@@ -1833,11 +1848,13 @@ def _require_current_joint(scene, r):
     if r.joint_type in EXTRA_MODES and (not r.insert or r.insert.name not in scene.objects or
             r.insert.get("ff_accessory")!=r.joint_id or r.insert.parent!=a):
         raise RuntimeError("缺少连接配件，请重算连接")
+    if r.joint_type in EXTRA_MODES and r.insert.get("ff_bound")!=_bound_state(r.insert):
+        raise RuntimeError(f"{r.insert.name} 配件几何或位置已变，请重算连接")
     if not _joint_matches(r, a, b, scene):
         raise RuntimeError(f"{r.name} 板形、板厚或相对位置已变，请重算连接")
     count = sum(1 for o in (a, b) for m in o.modifiers
                 if m.show_viewport and m.type == "BOOLEAN" and m.object
-                and m.object.parent == o and m.object.get(JOINT_ID_TAG) == r.joint_id)
+                and m.object.parent == o and m.object.get(JOINT_ID_TAG) == r.joint_id and _valid_operand(m))
     if count != r.helper_count or not count:
         raise RuntimeError(f"{r.name} 缺少布尔几何，请重算连接")
 
@@ -2012,6 +2029,7 @@ def _update_insert(r,staged):
     obj.parent = staged.plate_a
     obj.matrix_parent_inverse = obj.parent.matrix_world.inverted()
     obj.matrix_basis = Matrix.Identity(4)
+    obj["ff_bound"] = _bound_state(obj)
 
 
 
@@ -3792,7 +3810,7 @@ def _holes_ready(scene,obj):
     uid = obj.get("ff_hole_id")
     return not uid or (obj.get("ff_hole_state")==_hole_state(scene,obj) and
                        any(m.type=="BOOLEAN" and m.object and m.object.parent==obj and m.show_viewport
-                           and m.object.get(JOINT_ID_TAG)==uid for m in obj.modifiers))
+                           and m.object.get(JOINT_ID_TAG)==uid and _valid_operand(m) for m in obj.modifiers))
 
 
 def _mark_positions(scene,obj):
@@ -4746,6 +4764,8 @@ class FLATFAB_PG_Settings(PropertyGroup):
         description="读取 Boolean 等修改器计算后的最终几何",
         default=True,
     )
+    include_accessories: BoolProperty(name="带配件",default=True,
+        description="首次展平两块连接原板时自动加入插销或锁片，原位更新不增加零件")
     clear_before_build: BoolProperty(
         name="生成前清空旧结果",
         description="只删除本插件生成并带标记的旧展平对象",
@@ -4994,6 +5014,12 @@ class FLATFAB_OT_flatten_selected(Operator):
                 source_objects.append(obj)
         try:
             context.view_layer.update()
+            if settings.include_accessories and not (self.refresh or selected_flat or self.sync_all):
+                selected = set(source_objects)
+                for r in scene.flatfab_joints:
+                    if r.joint_type in EXTRA_MODES and r.insert and r.insert not in selected and all(
+                            obj in selected for obj in _ends(r)):
+                        source_objects.append(r.insert)
             _check_connections(scene, source_objects)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
@@ -6077,7 +6103,9 @@ class FLATFAB_PT_main(Panel):
             row = box.row(align=True)
             row.prop(settings, "use_modifiers", text="含修改器")
             row.prop(settings, "long_side_horizontal", text="长边水平")
-            box.prop(settings, "clear_before_build")
+            row = box.row(align=True)
+            row.prop(settings,"clear_before_build")
+            row.prop(settings,"include_accessories")
             action = box.row()
             action.operator("flatfab.flatten_selected", text="展平", icon="MODIFIER").refresh = False
             action.operator("flatfab.flatten_selected", text="原位更新", icon="FILE_REFRESH").refresh = True

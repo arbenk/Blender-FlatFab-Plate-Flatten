@@ -269,3 +269,27 @@ assert f.flatten_selected()=={'FINISHED'}
 assert f.delete_joint(joint_id=r.joint_id)=={'FINISHED'}
 assert not any(obj.get('ff_accessory') for obj in s.objects)
 print('LATCH PASS')
+bpy.data.collections['KEYLayout'].name='OldKeyLayout'
+s,p,a,b=trial('KEY')
+r=s.flatfab_joints[0]
+ins=r.insert
+def expect_stale():
+ bpy.context.view_layer.update()
+ try:
+  m._require_current_joint(s,r)
+ except RuntimeError:
+  return
+ raise AssertionError('stale joint accepted')
+ins.location.x+=2
+expect_stale()
+assert m._sync_joints(bpy.context)==1
+a.modifiers[0].object.data.vertices[0].co.y+=1
+expect_stale()
+assert m._sync_joints(bpy.context)==1
+a.modifiers[0].operation='UNION'
+expect_stale()
+assert m._sync_joints(bpy.context)==1
+assert f.flatten_selected()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+assert {m._source(x) for x in flats}=={a,b,ins}
+print('BOUND PASS')
