@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.4.0**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.4.1**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -40,6 +40,10 @@
 8. **加工图层**　SVG、DXF 支持内外切割、文字、边框、标记、浅刻和参考线。激活展平件，在「标记与浅刻线」按线号填写局部起终点，单位 mm，写入后随零件移动。DXF 线宽取最近标准档。标记检查外接框，凹口和内孔处需复核。GUIDE 请设为不加工。PDF 不承载分层，有自定义线段时会阻止 PDF 输出。沉头参考圆请用 SVG 或 DXF。
 9. **编号与报价**　按「自动编号」生成板件号和连接号。勾选零件标注与连接号可显示配对编号。CSV 包含配对关系和边插齿槽序号。合并模式只合并同张、材料厚度与切缝一致、网格记录和标记相同且镜像状态一致的件，数值列为合计。费用按净面积 × 材料单价、切割长度 × 切割单价、SCORE 与 ENGRAVE 线段长度 × 刻线单价相加。不含文字、损耗、工时和整张采购成本。
 10. **轮廓圆角**　可选全部或投影上、下、左、右极值处的外角。始终保护已有孔槽和插齿，可另设避让接触边和保护距离。按板件记录范围与半径。平面圆角进入刀线，厚度方向倒角需另行后加工。
+
+## 2.4.1 · 工程更新与 UV 一致性修复
+
+检查外部修改器生成的几何变化和重复展平件。UV 回贴前检查全部目标，失败时回滚，避免部分更新。旧工程若使用阵列等外部修改器，请先更新变化件。更新独立配件时保留材质槽和拓扑匹配的 UV。同步可修复缺失的开孔和轮廓切刀，清理失去目标的修改器。若同步中途出错，请检查最近操作，已完成的步骤可撤销。
 
 ## 第一个项目 · 两块隔板和一块底板
 

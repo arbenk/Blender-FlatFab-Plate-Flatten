@@ -504,3 +504,158 @@ assert f.preflight()=={'CANCELLED'}
 assert f.line(action='REMOVE')=={'FINISHED'}
 assert f.preflight()=={'FINISHED'}
 print('PREFLIGHT PAIR GUARDS PASS')
+s=bpy.data.scenes.new("Failures")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection="FailuresLayout"
+p.export_page_mode="CONTENT"
+a=plate("First",(40,25,3),(0,0,0))
+b=plate("Second",(40,25,3),(80,0,0))
+a.select_set(True)
+arr=a.modifiers.new("Test","ARRAY")
+arr.count=2
+arr.relative_offset_displace.x=1.2
+assert f.flatten_selected()=={'FINISHED'}
+arr.count=3
+assert f.preflight()=={'CANCELLED'}
+other=next(o for o in m.generated_objects(bpy.data.collections[p.output_collection]) if m._source(o)==b)
+other.location.y+=120
+bpy.context.view_layer.update()
+assert f.flatten_selected(changed_only=True)=={'FINISHED'}
+assert f.preflight()=={'FINISHED'}
+arr.count=3
+while len(b.data.uv_layers)<8:
+ b.data.uv_layers.new()
+try:
+ uvresult=f.update_uv()
+except RuntimeError:
+ uvresult={'CANCELLED'}
+assert uvresult=={'CANCELLED'} and m.UV_MAP_NAME not in a.data.uv_layers
+b.data.uv_layers.remove(b.data.uv_layers[-1])
+assert f.update_uv()=={'FINISHED'}
+assert a.data.uv_layers[m.UV_MAP_NAME].active_render
+assert f.update_uv()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+dupe=flats[0].copy()
+bpy.data.collections[p.output_collection].objects.link(dupe)
+dupe.location.y+=80
+assert f.preflight()=={'CANCELLED'}
+print('UV ARRAY DUPLICATE PASS')
+bpy.data.objects.remove(dupe,do_unlink=True)
+def uv_values(obj):
+ return [tuple(v.vector) for v in obj.data.uv_layers[m.UV_MAP_NAME].uv]
+before_uv=[uv_values(obj) for obj in (a,b)]
+other.location.x+=50
+real=m.write_layout_uv
+written=[]
+def broken(obj,*args):
+ result=real(obj,*args)
+ written.append(obj)
+ if len(written)==2:
+  raise RuntimeError("simulated failure")
+ return result
+m.write_layout_uv=broken
+try:
+ try:
+  result=f.update_uv()
+ except RuntimeError:
+  result={'CANCELLED'}
+ assert result=={'CANCELLED'} and len(written)==2
+ assert [uv_values(obj) for obj in (a,b)]==before_uv
+finally:
+ m.write_layout_uv=real
+assert f.update_uv()=={'FINISHED'}
+assert [uv_values(obj) for obj in (a,b)]!=before_uv
+print('UV ROLLBACK PASS')
+import tempfile,pathlib
+s=bpy.data.scenes.new('Roundtrip')
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection='RoundtripLayout'
+p.export_page_mode='SHEET'
+p.sheet_width_mm=200
+p.sheet_height_mm=140
+p.use_sheet_size=p.multi_sheet=p.use_kerf=p.split_cuts=True
+p.kerf_mm=.15
+p.gap_mm=8
+p.sync_uv=True
+a=plate("Deck",(90,60,3),(0,0,-1.5))
+b=plate("Wall",(60,3,35),(0,0,17.5))
+a.select_set(True)
+p.joint_type='WEDGE'
+assert f.create_joint()=={'FINISHED'}
+b.select_set(False)
+bpy.context.view_layer.objects.active=a
+p.hole_kind='SINK'
+p.hole_x=17
+p.hole_y=17
+assert f.holes()=={'FINISHED'}
+assert f.outline()=={'FINISHED'}
+b.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+assert f.number()=={'FINISHED'}
+assert f.preflight()=={'FINISHED'}
+assert f.update_uv()=={'FINISHED'}
+with tempfile.TemporaryDirectory() as folder:
+ path=str(pathlib.Path(folder)/'装配.blend')
+ bpy.ops.wm.save_as_mainfile(filepath=path,relative_remap=False)
+ bpy.ops.wm.open_mainfile(filepath=path)
+ s=bpy.data.scenes['Roundtrip']
+ bpy.context.window.scene=s
+ p=s.flatfab_settings
+ a,b=s.objects['Deck'],s.objects['Wall']
+ assert f.preflight()=={'FINISHED'}
+ r=s.flatfab_joints[0]
+ mat=bpy.data.materials.new("AccessoryStock")
+ for piece in (a,b,r.insert):
+  piece.data.materials.append(mat)
+ r.insert.data.uv_layers.new(name='Artwork')
+ a.name='Renamed'
+ bpy.ops.object.select_all(action='DESELECT')
+ a.select_set(True)
+ b.select_set(True)
+ bpy.context.view_layer.objects.active=b
+ m._load_record(bpy.context,r)
+ p.lock_length=25
+ assert f.create_joint()=={'FINISHED'}
+ assert f.preflight()=={'CANCELLED'}
+ assert f.sync_project()=={'FINISHED'}
+ assert f.preflight()=={'FINISHED'}
+ assert all(m.UV_MAP_NAME in o.data.uv_layers for o in (a,b,r.insert))
+ assert r.insert.active_material==mat and 'Artwork' in r.insert.data.uv_layers
+ for fmt in ['SVG','DXF','PDF']:
+  p.export_format=fmt
+  target=pathlib.Path(folder)/(fmt+'.zip')
+  assert f.batch_export(filepath=str(target))=={'FINISHED'}
+  with zipfile.ZipFile(target) as job:
+   assert not job.testzip() and 'Renamed' in job.read('BOM.csv').decode('utf-8-sig')
+print('ROUNDTRIP PASS')
+s=bpy.data.scenes.new("Recovery")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection="RecoveryLayout"
+p.export_page_mode="CONTENT"
+a=plate("Recovery",(60,40,3),(0,0,0))
+assert f.holes()=={'FINISHED'}
+assert f.outline()=={'FINISHED'}
+for label in ("HOLES","OUTLINE"):
+ for delete_helper in (False,True):
+  mod=next(mod for mod in a.modifiers if mod.name.endswith(label))
+  uid=mod.object.get(m.JOINT_ID_TAG)
+  if delete_helper:
+   bpy.data.objects.remove(mod.object,do_unlink=True)
+  else:
+   a.modifiers.remove(mod)
+  assert f.sync_project()=={'FINISHED'}
+  assert not any(h.get(m.JOINT_ID_TAG)==uid for h in s.objects)
+  assert len(a.modifiers)==2 and all(mod.object for mod in a.modifiers)
+assert f.flatten_selected()=={'FINISHED'}
+p.clear_before_build=False
+bpy.ops.object.select_all(action="DESELECT")
+a.select_set(True)
+assert f.flatten_selected()=={'CANCELLED'}
+assert f.preflight()=={'FINISHED'}
+print("RECOVERY PASS")

@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 4, 0)
+ADDON_VERSION = (2, 4, 1)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1878,12 +1878,41 @@ def _check_connections(scene, objects, check_outline=True):
             raise RuntimeError("展平带连接的板件请开启「含修改器」")
 
 
+def _external_geometry(obj, settings):
+    if not settings.use_modifiers:
+        return None
+    # Built-in FlatFab operands have their own binding checks. For arbitrary
+    # modifier stacks the evaluated mesh also captures referenced objects.
+    external = obj.data.shape_keys or any(
+        mod.show_viewport and mod.name!=BEVEL_NAME and mod.type!="SOLIDIFY" and
+        not (mod.type=="BOOLEAN" and mod.object and mod.object.get(JOINT_HELPER_TAG))
+        for mod in obj.modifiers)
+    if not external:
+        return None
+    bevel = obj.modifiers.get(BEVEL_NAME)
+    hide = bevel and bevel.type=="BEVEL" and bevel.show_viewport
+    try:
+        if hide:
+            bevel.show_viewport=False
+        graph=bpy.context.evaluated_depsgraph_get()
+        return _mesh_stamp(obj.evaluated_get(graph).data)
+    finally:
+        if hide:
+            bevel.show_viewport=True
+            bpy.context.view_layer.update()
+
+
+
 def _cut_state(obj, scene, settings):
-    return json.dumps([scene.unit_settings.scale_length, _plate_state(obj), settings.use_modifiers,
+    state=[scene.unit_settings.scale_length, _plate_state(obj), settings.use_modifiers,
                        settings.projection_mode, bool(obj.get("ff_stock_rotate",True) and settings.long_side_horizontal),
                        settings.angle_tolerance, settings.plane_tolerance_mm,
                        [(m.type, m.show_viewport, m.object.get(JOINT_ID_TAG) if m.type == "BOOLEAN" and m.object else None)
-                        for m in obj.modifiers if m.name != BEVEL_NAME]])
+                        for m in obj.modifiers if m.name != BEVEL_NAME]]
+    evaluated=_external_geometry(obj,settings)
+    if evaluated:
+        state.append(evaluated)
+    return json.dumps(state)
 
 
 def _check_lines(scene, objects):
@@ -2009,6 +2038,8 @@ def _limits(p,chains):
 
 def _check_output(scene, flats):
     sources = [_source(flat) for flat in flats]
+    if len(set(sources))!=len(sources):
+        raise RuntimeError("同一源板件对应多个展平件，请移除重复件或复制原板后重新展平")
     _check_connections(scene, sources)
     for flat, obj in zip(flats, sources):
         if not obj or obj.name not in scene.objects:
@@ -2080,6 +2111,28 @@ def _drop_insert(r):
         _remove_flat(r.insert)
 
 
+def _carry_insert_data(old,mesh):
+    # The same design keeps vertex and loop order on dimensional edits.
+    for material in old.materials:
+        mesh.materials.append(material)
+    if (len(mesh.polygons)!=len(old.polygons) or len(mesh.loops)!=len(old.loops)
+            or any(a.vertex_index!=b.vertex_index for a,b in zip(old.loops,mesh.loops))):
+        return
+    for a,b in zip(old.polygons,mesh.polygons):
+        b.material_index=a.material_index
+    from array import array
+    for layer in old.uv_layers:
+        dest=mesh.uv_layers.new(name=layer.name)
+        values=array("f",[0])*(2*len(old.loops))
+        layer.uv.foreach_get("vector",values)
+        dest.uv.foreach_set("vector",values)
+        if layer.active_render:
+            dest.active_render=True
+    if old.uv_layers:
+        mesh.uv_layers.active_index=old.uv_layers.active_index
+
+
+
 def _update_insert(r,staged):
     verts,faces = vars(staged).pop("extra_geometry")
     mesh = bpy.data.meshes.new("FlatFab 配件")
@@ -2092,6 +2145,7 @@ def _update_insert(r,staged):
         r.insert = obj
     else:
         old = obj.data
+        _carry_insert_data(old,mesh)
         obj.data = mesh
         if not old.users:
             bpy.data.meshes.remove(old)
@@ -2184,8 +2238,12 @@ def write_layout_uv_world_object(helper_obj, source_obj, flat_obj, rows, scene, 
     """Give UNION helper geometry the same atlas projection as its source plate."""
     if helper_obj.type != "MESH" or not helper_obj.data.loops:
         return
+    if helper_obj.data.users>1:
+        helper_obj.data=helper_obj.data.copy()
     mesh = helper_obj.data
     uv_layer = mesh.uv_layers.get(UV_MAP_NAME) or mesh.uv_layers.new(name=UV_MAP_NAME)
+    if uv_layer is None:
+        raise RuntimeError(f"{helper_obj.name} 无法创建辅助体 UV")
     modern_uv = getattr(uv_layer, "uv", None)
     legacy_uv = getattr(uv_layer, "data", None)
     inv_source = source_obj.matrix_world.inverted_safe()
@@ -3460,7 +3518,7 @@ def write_layout_uv(source_obj, flat_obj, rows, scene, page):
 
     try:
         mesh.uv_layers.active = uv_layer
-        mesh.uv_layers.active_render = uv_layer
+        uv_layer.active_render = True
     except Exception:
         pass
 
@@ -3990,6 +4048,26 @@ def _hole_state(scene,obj):
     return json.dumps([_plate_state(obj),scene.unit_settings.scale_length])
 
 
+def _clear_plate_feature(obj,uid,label):
+    # A copied plate may still share the original cutter. Limit cleanup
+    # to this owner and retain operands referenced by another object.
+    if not uid:
+        return
+    prefix=f"{JOINT_MOD_PREFIX}{uid[:8]}_{label}"
+    for mod in list(obj.modifiers):
+        if mod.type!="BOOLEAN":
+            continue
+        if mod.object and mod.object.get(JOINT_ID_TAG)==uid:
+            obj.modifiers.remove(mod)
+        elif not mod.object and (mod.name==prefix or mod.name.startswith(prefix+".")):
+            obj.modifiers.remove(mod)
+    for helper in list(obj.children):
+        if (helper.get(JOINT_HELPER_TAG) and helper.get(JOINT_ID_TAG)==uid
+                and helper.users<=1 and helper.type=="MESH"):
+            _remove_flat(helper)
+
+
+
 def _replace_holes(scene,obj,records):
     frame = joint_plate_frame(obj,scene,scene.flatfab_settings)
     u,v,n = frame["u"],frame["v"],frame["n"]
@@ -4031,13 +4109,7 @@ def _replace_holes(scene,obj,records):
         except Exception:
             clear_joint_geometry(uid)
             raise
-    if previous:
-        for mod in list(obj.modifiers):
-            if mod.type=="BOOLEAN" and mod.object and mod.object.get(JOINT_ID_TAG)==previous:
-                old = mod.object
-                obj.modifiers.remove(mod)
-                if old.parent == obj and old.users<=1:
-                    _remove_flat(old)
+    _clear_plate_feature(obj,previous,"HOLES")
     obj[HOLES] = json.dumps(records)
     obj["ff_marks"] = json.dumps(marks)
     obj["ff_hole_id"] = uid if records else ""
@@ -4206,13 +4278,7 @@ def _outline_geometry(scene, obj, radius_mm, options=None):
 
 def _remove_outline(obj):
     uid = obj.get(OUTLINE_ID)
-    if uid:
-        for mod in list(obj.modifiers):
-            if mod.type == "BOOLEAN" and mod.object and mod.object.get(OUTLINE_ID) == uid:
-                helper = mod.object
-                obj.modifiers.remove(mod)
-                if helper.parent == obj and helper.users <= 1:
-                    _remove_flat(helper)
+    _clear_plate_feature(obj,uid,"OUTLINE")
     for key in (OUTLINE_ID, OUTLINE_STATE, OUTLINE_RADIUS):
         if key in obj:
             del obj[key]
@@ -5491,6 +5557,9 @@ class FLATFAB_OT_flatten_selected(Operator):
                     self.report({"ERROR"}, f"{source.name} 有多个展平件，请先消除重复")
                     return {"CANCELLED"}
                 by_source[source] = item
+        if by_source and not local and not settings.clear_before_build:
+            self.report({"WARNING"},"选中板件已在排版中，请使用原位更新或仅选择新增板件")
+            return {"CANCELLED"}
         if local and len(by_source) != len(source_objects):
             self.report({"ERROR"}, "部分板件尚未展平，请先使用展平")
             return {"CANCELLED"}
@@ -6091,7 +6160,7 @@ class FLATFAB_OT_sync_project(Operator):
         active = context.view_layer.objects.active
         collection = bpy.data.collections.get(p.output_collection)
         flats = generated_objects(collection) if collection else []
-        joints = rounded = skipped = refreshed = 0
+        joints = rounded = skipped = refreshed = holes = 0
         step = "检查源板件"
         try:
             context.view_layer.update()
@@ -6100,6 +6169,9 @@ class FLATFAB_OT_sync_project(Operator):
                 raise RuntimeError("排版含缺失的源板件，请检查连接和排版")
             if len(set(sources)) != len(sources):
                 raise RuntimeError("同一源板件有多个展平件，请先消除重复")
+            if flats and p.sync_uv:
+                step="预检 UV"
+                _uv_backup(set(sources),validate_only=True)
             step = "重算连接"
             joints = _sync_joints(context)
             context.view_layer.update()
@@ -6107,6 +6179,7 @@ class FLATFAB_OT_sync_project(Operator):
             for obj in [o for o in scene.objects if o.get("ff_hole_id")]:
                 if not _holes_ready(scene,obj):
                     _replace_holes(scene,obj,_hole_records(obj))
+                    holes+=1
             context.view_layer.update()
             step = "刷新圆角"
             plates = [obj for obj in scene.objects if obj.type == "MESH" and obj.get(OUTLINE_RADIUS)]
@@ -6125,7 +6198,7 @@ class FLATFAB_OT_sync_project(Operator):
                     step = "更新 UV"
                     if "FINISHED" not in bpy.ops.flatfab.update_uv():
                         raise RuntimeError("请检查源板件与 UV")
-            msg = f"重算 {joints} 组连接，刷新 {rounded} 件圆角，避让 {skipped} 处"
+            msg = f"重算 {joints} 组连接、{holes} 件开孔，刷新 {rounded} 件圆角，避让 {skipped} 处"
             if flats:
                 msg += f"，原位更新 {refreshed} 件刀线"
                 if p.sync_uv:
@@ -6137,12 +6210,15 @@ class FLATFAB_OT_sync_project(Operator):
             return {"FINISHED"}
         except Exception as exc:
             msg = f"{step}失败。{exc}"
-            if joints or rounded or refreshed:
-                msg += f"。已完成连接 {joints} 组、圆角 {rounded} 件、刀线 {refreshed} 件，可撤销"
+            if joints or holes or rounded or refreshed:
+                msg += f"。已完成连接 {joints} 组、开孔 {holes} 件、圆角 {rounded} 件、刀线 {refreshed} 件，可撤销"
             scene.flatfab_last_result = msg
-            self.report({"WARNING"}, msg[:240])
+            # Return FINISHED for Blender undo, but signal incomplete sync
+            # to scripts through an error report when any stage committed.
+            partial=bool(joints or holes or rounded or refreshed)
+            self.report({"ERROR"} if partial else {"WARNING"}, msg[:240])
             # Keep the undo step if an earlier stage already committed.
-            return {"FINISHED"} if joints or rounded or refreshed else {"CANCELLED"}
+            return {"FINISHED"} if partial else {"CANCELLED"}
         finally:
             for obj in list(context.selected_objects):
                 if obj not in selected:
@@ -6183,6 +6259,51 @@ class FLATFAB_OT_preflight(Operator):
         return {"FINISHED"}
 
 
+def _uv_backup(sources,validate_only=False):
+    from array import array
+    targets=set(sources)
+    targets.update(obj for obj in bpy.data.objects if obj.get(JOINT_HELPER_TAG)
+                   and obj.parent in sources and obj.get(JOINT_OPERATION_TAG)=="UNION")
+    saved=[]
+    for obj in targets:
+        mesh=obj.data
+        layer=mesh.uv_layers.get(UV_MAP_NAME)
+        if obj.library or mesh.library or mesh.is_editmode or not mesh.loops:
+            raise RuntimeError(f"{obj.name} 无法在当前状态写入 UV")
+        if layer is None and (len(mesh.uv_layers)>=8 or mesh.attributes.get(UV_MAP_NAME)):
+            raise RuntimeError(f"{obj.name} 的 UV 层已满或名称冲突，请腾出一个 UV 层")
+        if validate_only:
+            continue
+        values=None
+        if layer:
+            values=array("f",[0])*(2*len(mesh.loops))
+            layer.uv.foreach_get("vector",values)
+        render=next((uv.name for uv in mesh.uv_layers if uv.active_render),None)
+        saved.append((obj,mesh,values,mesh.uv_layers.active_index,render))
+    return saved
+
+
+def _restore_uv(saved):
+    for obj,mesh,values,index,render in saved:
+        if obj.data!=mesh:
+            tmp=obj.data
+            obj.data=mesh
+            if not tmp.users:
+                bpy.data.meshes.remove(tmp)
+        layer=mesh.uv_layers.get(UV_MAP_NAME)
+        if values is None:
+            if layer:
+                mesh.uv_layers.remove(layer)
+        else:
+            layer.uv.foreach_set("vector",values)
+        if mesh.uv_layers:
+            mesh.uv_layers.active_index=index
+            if render:
+                mesh.uv_layers[render].active_render=True
+        mesh.update()
+
+
+
 class FLATFAB_OT_update_uv(Operator):
     bl_idname = "flatfab.update_uv"
     bl_label = "更新 UV"
@@ -6203,6 +6324,7 @@ class FLATFAB_OT_update_uv(Operator):
             return {"CANCELLED"}
 
         try:
+            context.view_layer.update()
             # UV always represents the complete current manufacturing layout.
             # Border/labels never enter this geometry calculation.
             _check_output(scene, flat_objects)
@@ -6210,6 +6332,7 @@ class FLATFAB_OT_update_uv(Operator):
             # continue to map the original, uncompensated surface.
             object_data = _manufacturing_data(scene, flat_objects)
             page = compute_export_page(settings, object_data)
+            saved=_uv_backup({_source(o) for o in flat_objects})
         except Exception as exc:
             self.report({"ERROR"}, f"无法计算 UV 画布：{exc}")
             return {"CANCELLED"}
@@ -6250,7 +6373,8 @@ class FLATFAB_OT_update_uv(Operator):
             except Exception as exc:
                 failed.append((source_name, str(exc)))
 
-        if not updated:
+        if failed or not updated:
+            _restore_uv(saved)
             detail = "; ".join(f"{name}: {msg}" for name, msg in failed[:3])
             scene.flatfab_last_result = f"UV 更新失败。{detail}"
             self.report({"ERROR"}, scene.flatfab_last_result[:250])
@@ -6266,14 +6390,9 @@ class FLATFAB_OT_update_uv(Operator):
             msg += f"；同步 {helper_uvs} 个插齿辅助体 UV"
         if outside:
             msg += f"；{outside} 个板件 UV 超出 0–1（对应当前页面越界）"
-        if failed:
-            detail = "; ".join(f"{name}: {text}" for name, text in failed[:3])
-            msg += f"；失败 {len(failed)} 个：{detail}"
-        else:
-            msg += "。"
-
+        msg += "。"
         scene.flatfab_last_result = msg
-        if failed or outside or page["overflow"]:
+        if outside or page["overflow"]:
             self.report({"WARNING"}, msg[:250])
         else:
             self.report({"INFO"}, msg[:250])
