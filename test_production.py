@@ -293,3 +293,214 @@ assert f.flatten_selected()=={'FINISHED'}
 flats=m.generated_objects(bpy.data.collections[p.output_collection])
 assert {m._source(x) for x in flats}=={a,b,ins}
 print('BOUND PASS')
+s=bpy.data.scenes.new("Checks")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection='ChecksLayout'
+p.export_page_mode='CONTENT'
+p.stock_name='Birch'
+p.stock_color='Red'
+p.stock_rotate=False
+p.stock_mirror=False
+p.gauge_range=True
+p.gauge_start=2.8
+p.gauge_end=3.2
+p.gauge_step_mm=.1
+p.gauge_radius=.6
+p.gauge_tab=True
+p.gauge_labels=True
+p.gauge_choice=3.12
+p.kerf_mm=.12
+p.use_kerf=True
+assert f.calibrate()=={'FINISHED'}
+p.stock_rotate=True
+assert f.stock(action='LOAD')=={'FINISHED'}
+assert not p.stock_rotate and abs(p.joint_fit_mm-.06)<1e-5
+assert f.gauge()=={'FINISHED'} and len(bpy.context.selected_objects)==2
+assert len(m._gauge_widths(p))==5
+with tempfile.TemporaryDirectory() as tmp:
+ path=pathlib.Path(tmp)/'trial.svg'
+ assert f.gauge_svg(filepath=str(path))=={'FINISHED'}
+ assert len(ET.parse(path).findall('{*}path'))==2
+assert f.flatten_selected()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+assert len(flats)==2
+p.stock_kerf=True
+p.kerf_mm=.3
+assert abs(m._kerf(p,flats[0])-.12)<.00001
+assert f.mirror_selected()=={'CANCELLED'}
+assert f.rotate_selected_90()=={'CANCELLED'}
+print('STOCK GAUGE PASS')
+s=bpy.data.scenes.new("Audit")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection="AuditLayout"
+p.export_page_mode='CONTENT'
+roof=plate('Roof',(60,50,3),(0,0,10))
+panel=plate('Panel',(60,50,3),(0,0,0))
+roof.select_set(True)
+assert f.assembly()=={'FINISHED'} and p.findings=='[]'
+p.travel_check=20
+assert f.assembly()=={'FINISHED'} and '抽出' in m.json.loads(p.findings)[0][2]
+assert f.find_issue()=={'FINISHED'}
+assert panel.location.z==0
+p.travel_check=0
+roof.select_set(False)
+p.outline_scope='TOP'
+assert f.outline()=={'FINISHED'}
+assert m._outline_geometry(s,panel,2,('TOP',True,0))[2]==2
+assert f.flatten_selected()=={'FINISHED'}
+flat=m.generated_objects(bpy.data.collections[p.output_collection])[0]
+old=flat.matrix_world.copy()
+panel.data.vertices[0].co.z-=.00001
+assert f.sync_project()=={'FINISHED'}
+assert flat.matrix_world==old
+box=[(0,0),(50,0),(50,50),(0,50),(0,0)]
+hole=[(1,10),(4,10),(4,14),(1,14),(1,10)]
+p.min_web=1.5
+assert m._limits(p,[box,hole])
+p.min_web=0
+p.min_hole=4
+assert m._limits(p,[box,hole])
+p.min_hole=2
+assert not m._limits(p,[box,hole])
+print('PATH CORNER LIMITS PASS')
+bpy.ops.object.select_all(action="DESELECT")
+flat.select_set(True)
+bpy.context.view_layer.objects.active=flat
+p.export_labels=True
+p.split_cuts=True
+p.engrave_price=2
+p.stock_price=100
+p.cut_price=1
+for i,layer in enumerate(('MARK','GUIDE','SCORE','ENGRAVE'),1):
+ p.aux_index=i
+ p.aux_layer=layer
+ p.aux_y=p.aux_v=4+i
+ assert f.line()=={'FINISHED'}
+p.aux_index=1
+assert f.line(action='LOAD')=={'FINISHED'} and p.aux_layer=='MARK'
+data=m._manufacturing_data(s,[flat])
+page=m.compute_export_page(p,data)
+with tempfile.TemporaryDirectory() as tmp:
+ path=pathlib.Path(tmp)/'layers.svg'
+ m.export_svg(path,p,data,page)
+ root=ET.parse(path)
+ assert len(root.findall('.//{*}line'))==4
+ m.export_dxf(path,p,data,page)
+ dx=path.read_text(encoding="utf8").split('ENTITIES')[1]
+ assert all(layer in dx for layer in ['MARK','GUIDE','SCORE','ENGRAVE'])
+rows=list(csv.reader(io.StringIO(m._bill(s,[flat]).decode('utf-8-sig'))))
+assert float(rows[1][13])==20 and float(rows[1][14])>.3
+p.aux_index=1
+assert f.line(action='REMOVE')=={'FINISHED'}
+print('AUX COST PASS')
+s=bpy.data.scenes.new('BatchCheck')
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection='CombinedLayout'
+p.export_page_mode='CONTENT'
+a=plate('Q1',(50,20,3),(0,0,0))
+b=plate('Q2',(50,20,3),(100,0,0))
+a.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+p.bill_group=True
+rows=list(csv.reader(io.StringIO(m._bill(s,flats).decode('utf-8-sig'))))
+assert len(rows)==2 and int(rows[1][7])==2
+fa,fb=flats
+mesh=fa.data
+fb.location=fa.location
+bpy.context.view_layer.update()
+fa.data.vertices[0].co.x+=.01
+try:
+ f.flatten_selected(changed_only=True)
+except RuntimeError:
+ pass
+assert fa.data==mesh
+fb.location.x+=100
+assert f.flatten_selected(changed_only=True)=={'FINISHED'}
+assert fa.data!=mesh
+print('GROUP AND REFRESH PASS')
+p.stock_name="Birch"
+p.kerf_mm=.14
+p.stock_rotate=False
+assert f.stock(action='SAVE')=={'FINISHED'}
+with tempfile.TemporaryDirectory() as tmp:
+ path=pathlib.Path(tmp)/'materials.json'
+ assert f.stock_export(filepath=str(path))=={'FINISHED'}
+ assert f.stock(action='REMOVE')=={'FINISHED'}
+ assert f.stock_import(filepath=str(path))=={'FINISHED'}
+ assert f.stock_import(filepath=str(path))=={'FINISHED'} and len(p.stock_presets)==1
+ p.stock_name="Birch"
+ assert f.stock(action='LOAD')=={'FINISHED'} and not p.stock_rotate
+p.stock_rotate=True
+for original in (a,b):
+ m._assign_stock(original,p)
+p.reuse_offcut=True
+p.offcut_w=65
+p.offcut_h=35
+p.use_sheet_size=True
+p.multi_sheet=True
+p.sheet_width_mm=120
+p.sheet_height_mm=80
+p.sheet_margin_mm=5
+p.export_page_mode='SHEET'
+p.export_format='SVG'
+assert f.repack()=={'FINISHED'}
+pages=m._sheet_report(s,flats)
+assert len(pages)==2 and abs(pages[0]['rate']-100000/2275)<.01
+with tempfile.TemporaryDirectory() as tmp:
+ path=pathlib.Path(tmp)/'offcuts.zip'
+ assert f.batch_export(filepath=str(path))=={'FINISHED'}
+ with zipfile.ZipFile(path) as job:
+  widths=sorted(float(ET.fromstring(job.read(name)).get('width')[:-2]) for name in job.namelist() if name.endswith('.svg'))
+  assert widths==[65,120]
+p.stock_kerf=True
+p.use_kerf=True
+m._source(flats[0])['ff_kerf_mm']=.18
+m._source(flats[1])['ff_kerf_mm']=.24
+for part,width in zip(m._manufacturing_data(s,flats),[.18,.24]):
+ xs=[x for x,y in part["chains"][0]]
+ assert abs(max(xs)-min(xs)-(part['bbox'][2]-part['bbox'][0])-width)<.001
+print('OFFCUT STOCK IO PASS')
+s,p,a,b=trial('SLIDE')
+p.output_collection='PairLabels'
+p.export_page_mode='CONTENT'
+assert f.flatten_selected()=={'FINISHED'}
+assert f.number()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+p.joint_labels=True
+p.label_mode='CODE'
+assert all('J001' in m._part_label(part,p) for part in m.export_object_data(s,flats))
+assert 'J001' in m._bill(s,flats).decode('utf-8-sig')
+print('PAIR PASS')
+flats[0].scale.x=1.1
+assert f.preflight()=={'CANCELLED'}
+flats[0].scale.x=1
+assert f.preflight()=={'FINISHED'}
+s,p,a,b=trial('EDGE_INSERT')
+p.output_collection='PairDetail'
+p.export_page_mode='CONTENT'
+assert f.flatten_selected()=={'FINISHED'}
+assert f.number()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+assert '齿01↔槽01' in m._bill(s,flats).decode('utf-8-sig')
+bpy.ops.object.select_all(action='DESELECT')
+a.select_set(True)
+b.select_set(True)
+bpy.context.view_layer.objects.active=b
+p.min_web=.1
+assert f.assembly()=={'FINISHED'}
+p.min_web=0
+p.export_format='PDF'
+bpy.context.view_layer.objects.active=flats[0]
+flats[0].select_set(True)
+assert f.line()=={'FINISHED'}
+assert f.preflight()=={'CANCELLED'}
+assert f.line(action='REMOVE')=={'FINISHED'}
+assert f.preflight()=={'FINISHED'}
+print('PREFLIGHT PAIR GUARDS PASS')
