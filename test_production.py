@@ -1,0 +1,57 @@
+import bpy,zipfile,types,sys
+m=types.ModuleType('flat_test')
+sys.modules[m.__name__]=m
+exec(compile(zipfile.ZipFile('dist/flatfab_plate_flatten.zip').read('__init__.py'),'addon','exec'),m.__dict__)
+m.register()
+s=bpy.context.scene
+p=s.flatfab_settings
+assert p.solidify_thickness_mm==3 and p.joint_tolerance_mm==1.5 and p.joint_tolerance_width_only
+p.solidify_thickness_mm=4
+assert p.joint_tolerance_mm==2
+p.solidify_thickness_mm=3
+s.unit_settings.scale_length=.001
+bpy.ops.object.select_all(action='DESELECT')
+def plate(name,dims,loc):
+ bpy.ops.mesh.primitive_cube_add(size=1,location=loc)
+ o=bpy.context.object;o.name=name;o.dimensions=dims
+ bpy.ops.object.transform_apply(location=False,rotation=False,scale=True)
+ return o
+f=bpy.ops.flatfab
+
+p.use_sheet_size=True
+p.multi_sheet=True
+p.sheet_width_mm=100
+p.sheet_height_mm=75
+p.sheet_margin_mm=5
+p.gap_mm=3
+p.stock_name="透明"
+objs=[]
+for i, thick in enumerate([3,3,3,3,5]):
+    o=plate("Part"+str(i),(60,30,thick),(i*100,0,0))
+    if i==3:
+        p.stock_name='黑色'
+    assert f.set_stock()=={'FINISHED'}
+    objs.append(o)
+for o in objs:
+    o.select_set(True)
+assert f.flatten_selected()=={'FINISHED'}
+def flats():
+    bpy.context.view_layer.update()
+    return m.generated_objects(bpy.data.collections[p.output_collection])
+def pages():
+    return m._pages(s, flats(), m._manufacturing_data(s, flats()))
+assert len(pages())==4
+assert f.repack_preserve()=={'FINISHED'}
+assert f.preflight()=={'FINISHED'}
+assert f.update_uv()=={'FINISHED'}
+before=[o.matrix_world.copy() for o in flats()]
+p.sheet_width_mm=20
+try:
+    f.repack()
+    raise AssertionError('Oversize allowed')
+except RuntimeError:
+    pass
+assert before==[o.matrix_world for o in flats()]
+p.sheet_width_mm=100
+assert f.repack()=={'FINISHED'}
+print('MULTI PASS')

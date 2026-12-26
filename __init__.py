@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (1, 9, 5)
+ADDON_VERSION = (2, 1, 0)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2144,6 +2144,149 @@ def translate_unit(unit, dx, dy):
     unit["bounds"] = (b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy)
 
 
+def _multi(p):
+    return p.use_sheet_size and p.multi_sheet
+
+
+def _stock_key(scene, flat):
+    obj = _source(flat)
+    if not obj:
+        raise RuntimeError(f"{flat.name} 缺少源板件")
+    material = obj.get("flatfab_stock") or (obj.active_material.name if obj.active_material else "未指定")
+    frame = joint_plate_frame(obj, scene, scene.flatfab_settings)
+    return material, round(bu_to_mm(scene, frame["thickness"]), 3)
+
+
+def _pitch(p):
+    return p.sheet_width_mm + 20.0
+
+
+def _sheet_index(p, bbox):
+    x0, y0, x1, y1 = bbox
+    index = math.floor(((x0+x1)*0.5) / _pitch(p))
+    left = index*_pitch(p)
+    tol = 0.002
+    if index < 0 or x0 < left-tol or x1 > left+p.sheet_width_mm+tol or y0 < -tol or y1 > p.sheet_height_mm+tol:
+        raise RuntimeError("零件越出单张板材范围，请调整位置或重新排版")
+    return index
+
+
+def _pages(scene, objects, data):
+    p = scene.flatfab_settings
+    pages = {}
+    for obj, part in zip(objects, data):
+        points = [pt for chain in part["chains"] for pt in chain]
+        x,y = zip(*points)
+        bbox = min(x), min(y), max(x), max(y)
+        index = _sheet_index(p, bbox)
+        key = _stock_key(scene, obj)
+        page = pages.setdefault(index, {"stock":key, "parts":[], "objects":[]})
+        if key != page["stock"]:
+            raise RuntimeError(f"第 {index+1} 张存在不同材料或板厚，请重新排版")
+        page["parts"].append(part)
+        page["objects"].append(obj)
+    return pages
+
+
+def _pack_many(scene, objects, preserve=False, initial=False):
+    p = scene.flatfab_settings
+    factor = bu_to_mm(scene, 1.0)
+    kerf = p.kerf_mm if p.use_kerf else 0.0
+    border = max(p.sheet_margin_mm, kerf/2)
+    gap = max(p.gap_mm, kerf+0.01)
+    w, h = p.sheet_width_mm, p.sheet_height_mm
+    units = build_layout_units(objects, p.use_lock_groups and not initial, p.use_name_lock_groups)
+    units = sort_layout_units(units, p.sort_mode)
+    pages = []
+    plan = {}
+    rotated = 0
+    for unit in units:
+        members = unit["members"]
+        stock = {_stock_key(scene, obj) for obj in members}
+        if len(stock) != 1:
+            raise RuntimeError(f"{unit['name']} 锁组包含不同材料或板厚")
+        key = stock.pop()
+        fixed = preserve or bool(unit["lock"])
+        obj = members[0]
+        if fixed:
+            width, height = unit["width"]*factor, unit["height"]*factor
+        else:
+            width, height = (v*factor for v in object_nominal_size_bu(scene,obj))
+        choices = [(width,height,False)]
+        if p.allow_rotate_90 and not fixed:
+            choices.append((height,width,True))
+        for index in range(len(pages)+1):
+            if index == len(pages):
+                pages.append({"stock":key,"rects":[]})
+            page = pages[index]
+            if page["stock"] != key:
+                continue
+            rects = page["rects"]
+            xs = {border} | {r[2]+gap for r in rects}
+            ys = {border} | {r[3]+gap for r in rects}
+            def candidates():
+                for y in sorted(ys):
+                    for x in sorted(xs):
+                        for a,b,turn in choices:
+                            if x+a > w-border+0.0001 or y+b > h-border+0.0001:
+                                continue
+                            if all(x+a+gap <= l+1e-6 or y+b+gap <= bottom+1e-6 or
+                                   x >= right+gap-1e-6 or y >= top+gap-1e-6
+                                   for l,bottom,right,top in rects):
+                                yield x,y,a,b,turn
+            placement = next(candidates(), None)
+            if placement:
+                break
+        if placement is None:
+            raise RuntimeError(f"{unit['name']} 单件或锁组放不下，请增大板材或缩小边距")
+        x,y,a,b,turn = placement
+        rects.append((x,y,x+a,y+b))
+        x += index*_pitch(p)
+        if fixed:
+            dx,dy = x/factor-unit["bounds"][0], y/factor-unit["bounds"][1]
+            for member in members:
+                plan[member] = Matrix.Translation((dx,dy,0)) @ member.matrix_world
+        else:
+            rot = Matrix.Rotation(math.pi/2,4,'Z') if turn else Matrix.Identity(4)
+            plan[obj] = Matrix.Translation(((x+(height if turn else 0))/factor,y/factor,0)) @ rot
+            rotated += int(turn)
+
+    originals = {obj:obj.matrix_world.copy() for obj in objects}
+    try:
+        for obj, matrix in plan.items():
+            obj.matrix_world = matrix
+        bpy.context.view_layer.update()
+        _check_lines(scene, objects)
+        _manufacturing_data(scene, objects)
+    except Exception:
+        for obj,matrix in originals.items():
+            obj.matrix_world = matrix
+        bpy.context.view_layer.update()
+        raise
+    groups = [unit for unit in units if unit["lock"]]
+    return {"objects":objects, "units":units, "overflow":[], "rotated_count":rotated,
+            "group_count":len(groups), "locked_parts":sum(len(u["members"]) for u in groups),
+            "sheets":len(pages)}
+
+
+class FLATFAB_OT_set_stock(Operator):
+    bl_idname = "flatfab.set_stock"
+    bl_label = "标记材料"
+    bl_description = "对选中原板标记当前材料名称，不改厚度。留空可清除标记"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        objects = _selected_plates(context)
+        if not objects:
+            self.report({"WARNING"}, "请选择原板")
+            return {"CANCELLED"}
+        for obj in objects:
+            obj["flatfab_stock"] = context.scene.flatfab_settings.stock_name.strip()
+        self.report({"INFO"}, f"已更新 {len(objects)} 件材料标记")
+        return {"FINISHED"}
+
+
+
 def arrange_preserve_orientation(scene, settings, objects):
     """Pack by translation only. Rotation, mirror, scale and lock-group offsets stay untouched."""
     units = build_layout_units(
@@ -2385,6 +2528,12 @@ def create_sheet_preview(scene, settings):
     h = mm_to_bu(scene, settings.sheet_height_mm)
     coords = [(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, h, 0.0), (0.0, h, 0.0)]
     edges = [(0, 1), (1, 2), (2, 3), (3, 0)]
+    if _multi(settings):
+        step = mm_to_bu(scene, _pitch(settings))
+        indices = sorted({0} | {max(0, int((object_world_xy_bounds_bu(o)[0]+0.0001*step)/step))
+                                 for o in generated_objects(collection)})
+        coords = [(x+i*step,y,z) for i in indices for x,y,z in coords]
+        edges = [(a+i*4,b+i*4) for i in range(len(indices)) for a,b in edges]
     mesh = bpy.data.meshes.new(f"{SHEET_OBJECT_NAME}_MESH")
     mesh.from_pydata(coords, edges, [])
     mesh.update()
@@ -2582,6 +2731,8 @@ def _manufacturing_data(scene, objects):
                 raise RuntimeError(f"{part['name']}  {exc}") from exc
             part["chains"] = shifted
         _validate_outlines([(d["name"],d["chains"]) for d in data])
+    if _multi(settings):
+        _pages(scene, objects, data)
     return data
 
 
@@ -2600,6 +2751,8 @@ def compute_export_page(settings, object_data):
         # Manufacturing sheet mode must preserve the exact Blender XY placement.
         # This is critical after manual rotation/mirror/locked-group positioning.
         page_w = settings.sheet_width_mm
+        if _multi(settings):
+            page_w += max(0, int(max_x // _pitch(settings))) * _pitch(settings)
         page_h = settings.sheet_height_mm
         offset_x = 0.0
         offset_y = 0.0
@@ -3854,6 +4007,8 @@ class FLATFAB_PG_Settings(PropertyGroup):
         soft_max=5000.0,
         precision=1,
     )
+    multi_sheet: BoolProperty(name="多张分材排版", default=False,
+                              description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
         name="按板材尺寸排版",
         description="使用指定板材宽高与边距作为排版边界",
@@ -4185,7 +4340,10 @@ class FLATFAB_OT_flatten_selected(Operator):
                     previous = by_source[_source(item)]
                     item.matrix_world = previous.matrix_world.copy()
             else:
-                layout_info = arrange_objects(scene, settings, created)
+                context.view_layer.update()
+                if _multi(settings) and old and not settings.clear_before_build:
+                    raise RuntimeError("多张排版请启用生成前清空旧结果，或使用原位更新")
+                layout_info = _pack_many(scene,created,initial=True) if _multi(settings) else arrange_objects(scene, settings, created)
             context.view_layer.update()
             if self.checked_sync:
                 _check_output(scene, created)
@@ -4218,7 +4376,10 @@ class FLATFAB_OT_flatten_selected(Operator):
                     _remove_flat(previous)
                 for item in created:
                     item.name = settings.prefix + _source_name(item)
-            remove_sheet_preview(output_collection)
+            if _multi(settings):
+                create_sheet_preview(scene, settings)
+            else:
+                remove_sheet_preview(output_collection)
 
             bpy.ops.object.select_all(action="DESELECT")
             for obj in created:
@@ -4266,7 +4427,12 @@ class FLATFAB_OT_repack(Operator):
             self.report({"ERROR"}, "输出 Collection 中没有本插件生成的对象")
             return {"CANCELLED"}
 
-        info = arrange_objects(scene, settings, objects)
+        try:
+            context.view_layer.update()
+            info = _pack_many(scene, objects, preserve=False) if _multi(settings) else arrange_objects(scene, settings, objects)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         if settings.use_sheet_size:
             create_sheet_preview(scene, settings)
         else:
@@ -4303,7 +4469,12 @@ class FLATFAB_OT_repack_preserve(Operator):
             self.report({"ERROR"}, "输出 Collection 中没有本插件生成的对象")
             return {"CANCELLED"}
 
-        info = arrange_preserve_orientation(scene, settings, objects)
+        try:
+            context.view_layer.update()
+            info = _pack_many(scene, objects, preserve=True) if _multi(settings) else arrange_preserve_orientation(scene, settings, objects)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         if settings.use_sheet_size:
             create_sheet_preview(scene, settings)
         else:
@@ -4957,6 +5128,7 @@ class FLATFAB_PT_main(Panel):
                 row = block.row(align=True)
                 row.prop(settings, "stock_name", text="名称")
                 row.operator("flatfab.stock", text="保存").action = "SAVE"
+                block.operator("flatfab.set_stock", text="仅标记选中原板材料")
                 if settings.stock_presets:
                     row = block.row(align=True)
                     row.prop_search(settings, "stock_name", settings, "stock_presets", text="")
@@ -5149,6 +5321,7 @@ class FLATFAB_PT_main(Panel):
             box.operator("flatfab.select_layout", icon="RESTRICT_SELECT_OFF")
             box.prop(settings, "use_sheet_size")
             if settings.use_sheet_size:
+                box.prop(settings,"multi_sheet")
                 row=box.row(align=True); row.prop(settings,"sheet_width_mm"); row.prop(settings,"sheet_height_mm")
                 box.prop(settings,"sheet_margin_mm")
                 box.operator("flatfab.update_sheet", icon="MESH_GRID")
@@ -5156,8 +5329,9 @@ class FLATFAB_PT_main(Panel):
                 box.prop(settings,"row_width_mm")
             row = box.row(align=True)
             row.prop(settings,"gap_mm", text="间距")
-            row.prop(settings,"square_packing", text="方形拼板")
-            if settings.square_packing:
+            if not _multi(settings):
+                row.prop(settings,"square_packing", text="方形拼板")
+            if settings.square_packing and not _multi(settings):
                 box.label(text="方形拼板会自动估算接近 1:1 的行宽", icon="INFO")
             box.prop(settings,"sort_mode")
             box.prop(settings,"allow_rotate_90")
@@ -5179,6 +5353,8 @@ class FLATFAB_PT_main(Panel):
                 box.label(text="请关闭加工软件的切缝补偿", icon="INFO")
             box.prop(settings,"export_scope")
             box.prop(settings,"export_page_mode")
+            if _multi(settings):
+                box.label(text="总览含全部选定板张与间隔", icon="INFO")
             if settings.export_page_mode == "SHEET":
                 box.label(text=f"页面：{settings.sheet_width_mm:g} × {settings.sheet_height_mm:g} mm")
                 box.label(text="保留当前 XY 坐标", icon="INFO")
@@ -5244,6 +5420,7 @@ classes = (
     FLATFAB_OT_load_joint_params,
     FLATFAB_OT_apply_joint_params,
     FLATFAB_OT_flatten_selected,
+    FLATFAB_OT_set_stock,
     FLATFAB_OT_repack,
     FLATFAB_OT_repack_preserve,
     FLATFAB_OT_mirror_selected,

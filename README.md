@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v1.9.5**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.1.0**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -17,6 +17,10 @@
 3. 回到 3D 视图，切换到物体模式，按 **N** 打开侧栏，进入 **制造 → FlatFab 板件制造**。
 
 **从旧版升级**　如果工程来自 1.9.2 或更早版本，先确认原板名称与旧记录一致，点击「升级旧连接 · 全部重算」，再「原位更新全部刀线」。使用旧版 H 扣的工程也建议重算一次，以应用 1.9.5 的扣舌方向修正。
+
+## 2.1.0 · 多板材自动排版
+
+在「板材排版」启用「按板材尺寸排版 → 多张分材排版」，设置单张规格后自动重排。同一材料名、同一实测厚度的零件可共用一张。已有实体可在「材料与试片」标记材料名，未标记时取活动材质名。不同颜色请使用不同材料名。各张从左到右间隔 20 mm，总览和 UV 共用完整画布。单件或锁组过大时保留原排版。
 
 ## 第一个项目 · 两块隔板和一块底板
 
