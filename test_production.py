@@ -158,3 +158,18 @@ assert f.sync_project()=={'FINISHED'}
 select_stock()
 assert f.holes(action='DELETE')=={'FINISHED'} and not o.modifiers
 print('HOLES PASS')
+import bmesh
+def volume(obj):
+ bpy.context.view_layer.update()
+ bm=bmesh.new()
+ bm.from_object(obj,bpy.context.evaluated_depsgraph_get())
+ result=abs(bm.calc_volume(signed=True))
+ bm.free()
+ return result
+p.hole_kind='NUT'
+for edge in 'BTRL':
+ p.nut_edge=edge
+ assert f.holes()=={'FINISHED'}
+ assert abs(volume(o)-(21000-6*(3.3*9.3+5.7*2.6)))<.1,volume(o)
+assert f.flatten_selected()=={'FINISHED'}
+print('NUT PASS')

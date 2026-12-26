@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 2, 0)
+ADDON_VERSION = (2, 2, 1)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -3535,7 +3535,7 @@ OUTLINE_ID = "ff_outline_id"
 
 HOLES = "ff_hole_sets"
 HOLE_FIELDS = ("hole_kind","hole_x","hole_y","hole_w","hole_h","hole_r","hole_angle",
-               "hole_nx","hole_ny","hole_dx","hole_dy","hole_points","hole_mark")
+               "hole_nx","hole_ny","hole_dx","hole_dy","hole_points","hole_mark","nut_edge","nut_spec","nut_width","nut_height","nut_depth","nut_bore")
 
 
 def _hole_records(obj):
@@ -3569,6 +3569,23 @@ def _hole_profile(q):
 
 
 def _hole_patterns(q, bounds):
+    if q["hole_kind"]=="NUT":
+        w,h,d = {"M3":(5.7,2.6,3.3),"M4":(7.2,3.4,4.4),"M5":(8.2,4.2,5.5)}.get(
+            q["nut_spec"],(q["nut_width"],q["nut_height"],q["nut_bore"]))
+        a,b,t = d/2,w/2,q["nut_depth"]
+        if a>=b:
+            raise RuntimeError("螺母宽度须大于螺丝孔径")
+        edge = q["nut_edge"]
+        length,depth = bounds if edge in "BT" else bounds[::-1]
+        for i in range(q["hole_nx"]):
+            x = q["hole_x"]+(i-(q["hole_nx"]-1)/2)*q["hole_dx"]
+            if abs(x)+b>=length/2 or t+h+d>=depth:
+                raise RuntimeError("螺母槽超出板边")
+            poly = [(-a,-.1),(a,-.1),(a,t),(b,t),(b,t+h),(a,t+h),(a,t+h+d),
+                    (-a,t+h+d),(-a,t+h),(-b,t+h),(-b,t),(-a,t)]
+            points = [(x+u,(v-depth/2)*(1 if edge in "BL" else -1)) for u,v in poly]
+            yield (points if edge in "BT" else [(y,x) for x,y in points]),None
+        return
     poly = _hole_profile(q)
     radians = math.radians(q["hole_angle"])
     co,si = math.cos(radians),math.sin(radians)
@@ -3602,7 +3619,12 @@ def _replace_holes(scene,obj,records):
         for pts,mark in _hole_patterns(q,bounds):
             if len(loops)>=256:
                 raise RuntimeError("单板最多 256 个孔")
-            for x,y in pts:
+            check = pts
+            if q["hole_kind"]=="NUT":
+                check = pts[2:]
+                for a,b in zip(pts[:2],(pts[-1],pts[2])):
+                    check.append(tuple(x+(y-x)*.11/(.1+q["nut_depth"]) for x,y in zip(a,b)))
+            for x,y in check:
                 point = (cx+x*scale,cy+y*scale)
                 if not _frame_contains_2d(frame,point) or _frame_boundary_clearance_2d(frame,point)<scale*0.001:
                     raise RuntimeError(f"第 {key} 组孔超出板材或落在已有孔内")
@@ -4518,9 +4540,15 @@ class FLATFAB_PG_Settings(PropertyGroup):
     inner_aci: IntProperty(name="内孔色号",min=1,max=255,default=5)
     outer_aci: IntProperty(name="外框色号",min=1,max=255,default=1)
     ui_holes: BoolProperty(default=False)
+    nut_edge: EnumProperty(name="开口边",items=[(k,n,"") for k,n in zip("BTRL","下上右左")])
+    nut_spec: EnumProperty(name="规格",items=[(k,k,"") for k in ("M3","M4","M5","手动")])
+    nut_width: FloatProperty(name="螺母宽",default=5.7,min=.1)
+    nut_height: FloatProperty(name="螺母厚",default=2.6,min=.1)
+    nut_depth: FloatProperty(name="距边",default=6,min=.1)
+    nut_bore: FloatProperty(name="孔径",default=3.3,min=.1)
     hole_group: IntProperty(name="孔组",min=1,default=1)
     hole_kind: EnumProperty(name="孔型",items=(("CIRCLE","圆孔",""),("RECT","矩形",""),("ROUND","圆角矩形",""),
-                    ("SLOT","长圆孔",""),("SINK","沉头标记","通孔加 SVG/DXF 沉头标记"),("CUSTOM","自定义","")))
+                    ("SLOT","长圆孔",""),("SINK","沉头标记","通孔加 SVG/DXF 沉头标记"),("CUSTOM","自定义",""),("NUT","T 型螺母槽","")))
     hole_x: FloatProperty(name="横移",default=0)
     hole_y: FloatProperty(name="纵移",default=0)
     hole_angle: FloatProperty(name="旋转 °",default=0)
@@ -5690,23 +5718,32 @@ class FLATFAB_PT_main(Panel):
             row.operator("flatfab.holes",text="载入").action="LOAD"
             row.operator("flatfab.holes",text="",icon="TRASH").action="DELETE"
             box.prop(settings,"hole_kind",text="")
-            if settings.hole_kind=="CUSTOM":
-                box.prop(settings,"hole_points",text="")
+            if settings.hole_kind=="NUT":
+                for a,b in [("nut_edge","nut_spec"),("nut_depth","hole_x"),("hole_nx","hole_dx")]:
+                    row=box.row(align=True)
+                    row.prop(settings,a)
+                    row.prop(settings,b)
+                if settings.nut_spec=="手动":
+                    for field in ("nut_width","nut_height","nut_bore"):
+                        box.prop(settings,field)
             else:
-                row = box.row(align=True)
-                circle = settings.hole_kind in {"CIRCLE","SINK"}
-                row.prop(settings,"hole_w",text="直径" if circle else "宽")
-                if not circle:
-                    row.prop(settings,"hole_h")
-                if settings.hole_kind=="SINK":
-                    box.prop(settings,"hole_mark")
-                if settings.hole_kind=="ROUND":
-                    box.prop(settings,"hole_r")
-            for x,y in [("hole_x","hole_y"),("hole_nx","hole_ny"),("hole_dx","hole_dy")]:
-                row=box.row(align=True)
-                row.prop(settings,x)
-                row.prop(settings,y)
-            box.prop(settings,"hole_angle")
+                if settings.hole_kind=="CUSTOM":
+                    box.prop(settings,"hole_points",text="")
+                else:
+                    row = box.row(align=True)
+                    circle = settings.hole_kind in {"CIRCLE","SINK"}
+                    row.prop(settings,"hole_w",text="直径" if circle else "宽")
+                    if not circle:
+                        row.prop(settings,"hole_h")
+                    if settings.hole_kind=="SINK":
+                        box.prop(settings,"hole_mark")
+                    if settings.hole_kind=="ROUND":
+                        box.prop(settings,"hole_r")
+                for x,y in [("hole_x","hole_y"),("hole_nx","hole_ny"),("hole_dx","hole_dy")]:
+                    row=box.row(align=True)
+                    row.prop(settings,x)
+                    row.prop(settings,y)
+                box.prop(settings,"hole_angle")
             box.operator("flatfab.holes",text="生成 / 更新孔组").action="APPLY"
 
 

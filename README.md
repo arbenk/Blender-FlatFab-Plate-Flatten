@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.2.0**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.2.1**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -49,6 +49,10 @@ SVG 和 DXF 可开启「分层切割」，先输出 CUT_INNER 内孔，再输出
 ## 2.2.0 · 参数化开孔
 
 选中板件后按孔组管理圆孔、矩形、圆角矩形、长孔、自定义多边形与沉头标记。支持旋转和阵列。沉头为通孔加 SVG / DXF 的 MARK 加工参考线，PDF 只输出通孔。
+
+## 2.2.1 · T 型螺母槽
+
+在开孔中选择 T 型螺母槽，设置开口边、距边、横移、列数和列距。M3 / M4 / M5 提供起始尺寸，手动模式可按实测填写螺母宽厚和孔径。适用于直板边。
 
 ## 第一个项目 · 两块隔板和一块底板
 
