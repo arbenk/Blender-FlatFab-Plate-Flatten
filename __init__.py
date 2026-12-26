@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 4, 1)
+ADDON_VERSION = (3, 0, 0)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -4590,6 +4590,9 @@ class FLATFAB_OT_clear_joint_geometry(Operator):
     bl_options = {"REGISTER", "UNDO"}
     joint_id: StringProperty(default="")
 
+    def invoke(self,context,event):
+        return context.window_manager.invoke_confirm(self,event)
+
     def execute(self, context):
         records = []
         if self.joint_id:
@@ -4630,6 +4633,9 @@ class FLATFAB_OT_delete_all_joints(Operator):
     bl_idname = "flatfab.delete_all_joints"
     bl_label = "删除全部连接定义"
     bl_options = {"REGISTER", "UNDO"}
+
+    def invoke(self,context,event):
+        return context.window_manager.invoke_confirm(self,event)
 
     def execute(self, context):
         scene = context.scene
@@ -4767,6 +4773,7 @@ def _bind_legacy(_):
 class FLATFAB_OT_load_joint_params(Operator):
     bl_idname = "flatfab.load_joint_params"
     bl_label = "载入连接参数"
+    bl_description = "重载已保存的连接参数，放弃未应用的修改"
     bl_options = {"REGISTER", "UNDO"}
     joint_id: StringProperty()
 
@@ -5085,7 +5092,6 @@ class FLATFAB_OT_gauge(Operator):
 
 class FLATFAB_PG_Settings(PropertyGroup):
     sync_uv: BoolProperty(name="含 UV", default=False, description="同步时按完整画布更新 FlatFab_Layout UV")
-    ui_stock: BoolProperty(name="材料与试片", default=False)
     stock_presets: CollectionProperty(type=FLATFAB_PG_Stock)
     min_web: FloatProperty(name="最窄留料",min=0,description="毫米，0 关闭。按平行或相向边之间的距离筛查")
     min_hole: FloatProperty(name="最小孔宽",min=0,description="毫米，按孔的最小包围宽度筛查")
@@ -5209,7 +5215,6 @@ class FLATFAB_PG_Settings(PropertyGroup):
     inner_width: FloatProperty(name="内孔线宽",default=0.1,min=0.001,precision=3)
     inner_aci: IntProperty(name="内孔色号",min=1,max=255,default=5)
     outer_aci: IntProperty(name="外框色号",min=1,max=255,default=1)
-    ui_holes: BoolProperty(default=False)
     nut_edge: EnumProperty(name="开口边",items=[(k,n,"") for k,n in zip("BTRL","下上右左")])
     nut_spec: EnumProperty(name="规格",items=[(k,k,"") for k in ("M3","M4","M5","手动")])
     nut_width: FloatProperty(name="螺母宽",default=5.7,min=.1)
@@ -5417,17 +5422,16 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
 
     # UI fold state
-    ui_results: BoolProperty(name="最近操作", default=False)
+    workflow: EnumProperty(name="工作流程",items=(
+        ("PARTS","板件","材料、试片、实体化、开孔和倒角"),
+        ("JOINTS","装配","参数化连接、干涉检查和连接记录"),
+        ("LAYOUT","排版","板材规格、展平、锁组和重排"),
+        ("OUTPUT","输出","加工图层、编号、刀线检查、UV 与导出")),default="PARTS")
+    record_search: StringProperty(name="查找板名、模式或编号",options={"TEXTEDIT_UPDATE","SKIP_SAVE"})
+    record_selected: BoolProperty(name="仅显示与选中原板相关的连接",options={"SKIP_SAVE"})
+    show_projection: BoolProperty(name="投影与识别")
+    show_rates: BoolProperty(name="加工单价")
     ui_detection: BoolProperty(name="接触检测设置", default=False)
-    ui_fold_setup: BoolProperty(name="展开单位与实体化", default=True)
-    ui_fold_joints: BoolProperty(name="展开参数化连接", default=True)
-    ui_fold_joint_records: BoolProperty(name="展开连接记录", default=False)
-    ui_fold_flatten: BoolProperty(name="展开 1:1 展平", default=True)
-    ui_fold_transform: BoolProperty(name="展开方向与锁组", default=False)
-    ui_fold_layout: BoolProperty(name="展开排版", default=False)
-    ui_fold_export: BoolProperty(name="展开导出", default=False)
-    ui_fold_uv: BoolProperty(name="展开 UV", default=False)
-    ui_fold_manage: BoolProperty(name="展开输出管理", default=False)
 
     export_format: EnumProperty(
         name="导出格式",
@@ -6405,6 +6409,9 @@ class FLATFAB_OT_clear_layout(Operator):
     bl_description = "删除输出 Collection 中由 FlatFab 生成的对象与板材预览"
     bl_options = {"REGISTER", "UNDO"}
 
+    def invoke(self,context,event):
+        return context.window_manager.invoke_confirm(self,event)
+
     def execute(self, context):
         settings = context.scene.flatfab_settings
         collection = bpy.data.collections.get(settings.output_collection)
@@ -6498,128 +6505,175 @@ class FLATFAB_OT_export_layout(Operator, ExportHelper):
 # -----------------------------------------------------------------------------
 
 
+def _section(layout, key, title, icon, opened=False, note=""):
+    header, body=layout.panel("flatfab_v3_"+key,default_closed=not opened)
+    header.label(text=title,icon=icon)
+    if note:
+        hint=header.row()
+        hint.alignment="RIGHT"
+        hint.active=False
+        hint.label(text=note)
+    return body.column(align=True) if body is not None else None
+
+
+def _duo(layout, settings, first, second, a=None, b=None):
+    row=layout.row(align=True)
+    for key,label in ((first,a),(second,b)):
+        if label is None:
+            row.prop(settings,key)
+        else:
+            row.prop(settings,key,text=label)
+    return row
+
+
+def _matching_records(scene, selected):
+    p=scene.flatfab_settings
+    query=p.record_search.strip().casefold()
+    types=p.bl_rna.properties["joint_type"].enum_items
+    for record in scene.flatfab_joints:
+        names=_names(record)
+        if p.record_selected and not selected.intersection(names):
+            continue
+        code=f"J{record.pair_number:03d}" if record.pair_number else ""
+        mode=types[record.joint_type].name
+        text=" ".join((code,mode,*names))
+        if not query or query in text.casefold():
+            yield record,code,mode,names
+
+
+class FLATFAB_OT_focus_joint(Operator):
+    bl_idname="flatfab.focus_joint"
+    bl_label="选中两块原板并载入参数"
+    bl_options={"UNDO"}
+    joint_id: StringProperty()
+
+    def execute(self,context):
+        record=_find_joint_record(context.scene,self.joint_id)
+        if not record or context.mode!="OBJECT":
+            return {"CANCELLED"}
+        a,b=_ends(record)
+        if any(not obj or obj.name not in context.view_layer.objects or obj.hide_select
+               or not obj.visible_get() for obj in (a,b)):
+            self.report({"WARNING"},"原板缺失、隐藏或不可选，请先检查视图层")
+            return {"CANCELLED"}
+        bpy.ops.object.select_all(action="DESELECT")
+        a.select_set(True)
+        b.select_set(True)
+        context.view_layer.objects.active=a
+        _load_record(context,record)
+        return {"FINISHED"}
+
+
 class FLATFAB_PT_main(Panel):
-    bl_label = "FlatFab 板件制造"
+    bl_label = "FlatFab  ·  板件制造"
     bl_idname = "FLATFAB_PT_main"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "制造"
 
-    def fold_header(self, layout, settings, prop_name, title, icon="NONE"):
-        group = layout.box()
-        opened = getattr(settings, prop_name)
-        header = group.row(align=True)
-        header.prop(settings, prop_name, text=title, emboss=False,
-                    icon="TRIA_DOWN" if opened else "TRIA_RIGHT")
-        header.label(text="", icon=icon)
-        body = group.column(align=True) if opened else None
-        return body, opened
-
     def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        settings = scene.flatfab_settings
+        layout=self.layout
+        layout.use_property_decorate=False
+        scene=context.scene
+        settings=scene.flatfab_settings
+        selected={obj.name for obj in _selected_plates(context)}
+        collection=bpy.data.collections.get(settings.output_collection)
+        flats=generated_objects(collection) if collection else []
+        tabs=layout.row(align=True)
+        tabs.scale_y=1.18
+        tabs.prop(settings,"workflow",expand=True)
+        row=layout.row(align=True)
+        count=sum(bool(o.get(GENERATED_TAG)) and not o.get(SHEET_TAG) for o in context.selected_objects)
+        selection=f"选中 {count} 件" if count and not selected else f"原板 {len(selected)}"
+        row.label(text=f"{selection}  ·  连接 {len(scene.flatfab_joints)}  ·  展平 {len(flats)}",icon="MESH_CUBE")
+        row=layout.row(align=True)
+        row.operator("flatfab.sync_project",text="同步工程",icon="FILE_REFRESH")
+        row.prop(settings,"sync_uv",text="含 UV")
+        if context.mode!="OBJECT":
+            layout.label(text="编辑板件请切回物体模式",icon="INFO")
+        if settings.workflow=="PARTS":
+            self.draw_parts(context,settings)
+        elif settings.workflow=="JOINTS":
+            self.draw_joints(context,settings,selected)
+        elif settings.workflow=="LAYOUT":
+            self.draw_layout(context,settings,flats)
+        else:
+            self.draw_output(context,settings,flats)
+        if scene.flatfab_last_result:
+            info=_section(layout,"results","最近操作","INFO")
+            if info is not None:
+                import textwrap
+                width=max(12,int(context.region.width/(15*context.preferences.system.ui_scale))-3)
+                for line in textwrap.wrap(scene.flatfab_last_result,width):
+                    info.label(text=line)
 
-        layout.use_property_decorate = False
-        selected = {obj.name for obj in _selected_plates(context)}
-        matches = _pair_records(scene, selected)
-        summary = layout.row()
-        summary.label(text=f"选中 {len(selected)} 块板件", icon="MESH_CUBE")
-        summary.label(text=f"{len(scene.flatfab_joints)} 连接 · mm", icon="LINKED")
-
-        row = layout.row(align=True)
-        if settings.findings and settings.findings!="[]":
-            issues=json.loads(settings.findings)
-            idx=settings.finding_index%len(issues)
-            nav=layout.row(align=True)
-            nav.operator("flatfab.find_issue",text="",icon="TRIA_LEFT").delta=-1
-            nav.operator("flatfab.find_issue",text=f"{idx+1}/{len(issues)} {issues[idx][2]}").delta=0
-            nav.operator("flatfab.find_issue",text="",icon="TRIA_RIGHT").delta=1
-        row.operator("flatfab.assembly", text="查干涉")
-        row.operator("flatfab.sync_project", text="同步工程")
-        row.prop(settings, "sync_uv")
-        # 1. Units / Solidify
-        box, opened = self.fold_header(layout, settings, "ui_fold_setup", "01   板件准备", "MOD_SOLIDIFY")
-        if opened:
-            row = box.row(align=True)
-            row.operator("flatfab.set_scene_unit", text="毫米").unit = "MM"
-            row.operator("flatfab.set_scene_unit", text="厘米").unit = "CM"
-            row.prop(settings, "solidify_offset", expand=True)
-            row = box.row(align=True)
-            row.prop(settings, "solidify_thickness_mm", text="板厚")
-            row.operator("flatfab.apply_solidify", text="实体化", icon="MOD_SOLIDIFY")
-            row = box.row(align=True)
-            row.prop(settings, "bevel_mm", text="倒角")
-            row.operator("flatfab.bevel", text="更新倒角", icon="MOD_BEVEL")
-
-            row = box.row(align=True)
-            row.prop(settings, "outline_radius_mm", text="半径")
-            row.operator("flatfab.outline", text="轮廓圆角").remove = False
-            row.operator("flatfab.outline", text="", icon="X").remove = True
+    def draw_parts(self,context,settings):
+        layout=self.layout
+        box=_section(layout,"stock","材料库","PRESET",note=settings.stock_name[:10])
+        if box is not None:
             row=box.row(align=True)
-            row.prop(settings,"outline_scope",text="")
-            row.prop(settings,"outline_contacts")
-            row.prop(settings,"outline_margin",text="保护")
-            block, show = self.fold_header(box, settings, "ui_stock", "材料与试片", "PRESET")
-            if show:
-                row = block.row(align=True)
-                row.prop(settings, "stock_name", text="名称")
-                row.operator("flatfab.stock", text="保存").action = "SAVE"
-                row=block.row(align=True)
-                row.operator("flatfab.stock_import",text="导入材料库")
-                row.operator("flatfab.stock_export",text="导出材料库")
-                block.prop(settings,"stock_color")
-                for left,right in [("stock_rotate","stock_mirror"),("stock_price","cut_price")]:
-                    row=block.row(align=True)
-                    row.prop(settings,left)
-                    row.prop(settings,right)
-                block.prop(settings,"engrave_price")
-                block.prop(settings,"stock_kerf")
-                block.operator("flatfab.set_stock", text="仅标记选中原板材料")
-                if settings.stock_presets:
-                    row = block.row(align=True)
-                    row.prop_search(settings, "stock_name", settings, "stock_presets", text="")
-                    row.operator("flatfab.stock", text="载入").action = "LOAD"
-                    row.operator("flatfab.stock", text="", icon="TRASH").action = "REMOVE"
-                row = block.row(align=True)
-                row.prop(settings,"nominal_mm",text="标称")
-                row.prop(settings,"solidify_thickness_mm",text="实测")
-                row = block.row(align=True)
-                row.prop(settings,"kerf_mm",text="切缝")
-                row.prop(settings,"joint_fit_mm",text="单侧余量")
-                block.prop(settings,"joint_tolerance_width_only")
-                block.separator(factor=0.5)
-                row = block.row(align=True)
-                row.prop(settings,"gauge_step_mm")
-                row.prop(settings,"gauge_range")
-                row=block.row(align=True)
-                if settings.gauge_range:
-                    row.prop(settings,"gauge_start")
-                    row.prop(settings,"gauge_end")
-                else:
-                    row.prop(settings,"gauge_pairs",text="每侧")
-                row=block.row(align=True)
-                row.prop(settings,"gauge_radius")
-                row.prop(settings,"gauge_tab")
-                row=block.row(align=True)
-                row.prop(settings,"gauge_choice")
-                row.operator("flatfab.calibrate")
-                widths = _gauge_widths(settings)
-                if widths[0]<=0:
-                    block.label(text="请检查范围与步长，最多 128 槽",icon="ERROR")
-                else:
-                    block.label(text=f"斜角端起  {widths[0]:g} – {widths[-1]:g} mm · {len(widths)} 槽")
-                row = block.row(align=True)
-                row.prop(settings,"gauge_depth_mm")
-                row.operator("flatfab.gauge", text="生成试片", icon="ADD")
-                row = block.row(align=True)
-                row.prop(settings,"gauge_labels")
-                row.operator("flatfab.gauge_svg", text="试片 SVG", icon="EXPORT")
-                if settings.use_kerf:
-                    block.label(text=f"导出补偿全宽 {settings.kerf_mm:g} mm", icon="INFO")
+            row.prop(settings,"stock_name",text="名称")
+            row.operator("flatfab.stock",text="保存").action="SAVE"
+            if settings.stock_presets:
+                row=box.row(align=True)
+                row.prop_search(settings,"stock_name",settings,"stock_presets",text="")
+                row.operator("flatfab.stock",text="载入").action="LOAD"
+                row.operator("flatfab.stock",text="",icon="TRASH").action="REMOVE"
+            box.prop(settings,"stock_color")
+            _duo(box,settings,"nominal_mm","solidify_thickness_mm","标称","实测")
+            _duo(box,settings,"kerf_mm","joint_fit_mm","切缝","单侧余量")
+            _duo(box,settings,"joint_tolerance_width_only","stock_kerf","仅宽度","按板补偿")
+            _duo(box,settings,"stock_rotate","stock_mirror")
+            box.operator("flatfab.set_stock",text="标记选中板件",icon="MATERIAL")
+            row=box.row(align=True)
+            row.operator("flatfab.stock_import",text="导入库",icon="IMPORT")
+            row.operator("flatfab.stock_export",text="导出库",icon="EXPORT")
+            box.prop(settings,"show_rates",text="加工单价",emboss=False,icon="TRIA_DOWN" if settings.show_rates else "TRIA_RIGHT")
+            if settings.show_rates:
+                _duo(box,settings,"stock_price","cut_price")
+                box.prop(settings,"engrave_price")
+        block=_section(layout,"gauge","公差试片","DRIVER_DISTANCE")
+        if block is not None:
+            row = block.row(align=True)
+            row.prop(settings,"gauge_step_mm")
+            row.prop(settings,"gauge_range")
+            row=block.row(align=True)
+            if settings.gauge_range:
+                row.prop(settings,"gauge_start")
+                row.prop(settings,"gauge_end")
+            else:
+                row.prop(settings,"gauge_pairs",text="每侧")
+            row=block.row(align=True)
+            row.prop(settings,"gauge_radius")
+            row.prop(settings,"gauge_tab")
+            row=block.row(align=True)
+            row.prop(settings,"gauge_choice")
+            row.operator("flatfab.calibrate")
+            widths = _gauge_widths(settings)
+            if widths[0]<=0:
+                block.label(text="请检查范围与步长，最多 128 槽",icon="ERROR")
+            else:
+                block.label(text=f"斜角端起  {widths[0]:g} – {widths[-1]:g} mm · {len(widths)} 槽")
+            row = block.row(align=True)
+            row.prop(settings,"gauge_depth_mm")
+            row.operator("flatfab.gauge", text="生成试片", icon="ADD")
+            row = block.row(align=True)
+            row.prop(settings,"gauge_labels")
+            row.operator("flatfab.gauge_svg", text="试片 SVG", icon="EXPORT")
+            if settings.use_kerf:
+                block.label(text=f"导出补偿全宽 {settings.kerf_mm:g} mm", icon="INFO")
 
-        box, opened = self.fold_header(layout, settings, "ui_holes", "参数化开孔", "MESH_CIRCLE")
-        if opened:
+        box=_section(layout,"base","单位与实体化","MOD_SOLIDIFY",True,note="参数 mm")
+        if box is not None:
+            row=box.row(align=True)
+            row.operator("flatfab.set_scene_unit",text="毫米").unit="MM"
+            row.operator("flatfab.set_scene_unit",text="厘米").unit="CM"
+            row=box.row(align=True)
+            row.prop(settings,"solidify_thickness_mm",text="板厚")
+            row.prop(settings,"solidify_offset",text="偏移")
+            box.operator("flatfab.apply_solidify",text="应用实体化",icon="MOD_SOLIDIFY")
+        box=_section(layout,"holes","孔组与螺母槽","MESH_CIRCLE")
+        if box is not None:
             row = box.row(align=True)
             row.prop(settings,"hole_group")
             row.operator("flatfab.holes",text="载入").action="LOAD"
@@ -6653,18 +6707,33 @@ class FLATFAB_PT_main(Panel):
                 box.prop(settings,"hole_angle")
             box.operator("flatfab.holes",text="生成 / 更新孔组").action="APPLY"
 
+        box=_section(layout,"corners","倒角与轮廓圆角","MOD_BEVEL",True)
+        if box is not None:
+            row=box.row(align=True)
+            row.prop(settings,"bevel_mm",text="厚度倒角")
+            row.operator("flatfab.bevel",text="更新倒角")
+            box.separator(factor=.5)
+            _duo(box,settings,"outline_radius_mm","outline_scope","平面半径","")
+            _duo(box,settings,"outline_contacts","outline_margin","避让接触边","保护")
+            row=box.row(align=True)
+            row.operator("flatfab.outline",text="更新轮廓圆角").remove=False
+            row.operator("flatfab.outline",text="",icon="X").remove=True
 
-        # 2. Parametric joints
-        box, opened = self.fold_header(layout, settings, "ui_fold_joints", "02   参数化连接", "MOD_BOOLEAN")
-        if opened:
+    def draw_joints(self,context,settings,selected):
+        layout=self.layout
+        scene=context.scene
+        matches=_pair_records(scene,selected)
+        box=_section(layout,"joint","参数化连接","MOD_BOOLEAN",True)
+        if box is not None:
+            if len(selected)!=2:
+                box.label(text="选两块原板，或多选批量边插",icon="INFO")
             row = box.row(align=True)
             row.prop(settings, "joint_type", text="")
             current = next((r for r in matches if r.joint_type == settings.joint_type), None)
             if current:
-                row.operator("flatfab.load_joint_params", text="重载", icon="FILE_REFRESH").joint_id = current.joint_id
+                row.operator("flatfab.load_joint_params", text="", icon="FILE_REFRESH").joint_id = current.joint_id
             if len(matches) > 1 or (matches and not current):
-                row = box.row(align=True)
-                row.label(text="载入")
+                row=box.grid_flow(columns=2,even_columns=True,align=True)
                 for r in matches:
                     label = settings.bl_rna.properties["joint_type"].enum_items[r.joint_type].name
                     row.operator("flatfab.load_joint_params", text=label).joint_id = r.joint_id
@@ -6774,12 +6843,6 @@ class FLATFAB_PT_main(Panel):
                 box.separator()
                 box.prop(settings, "joint_through_reverse")
 
-            box.separator(factor=0.5)
-            box.prop(settings, "ui_detection", icon="TRIA_DOWN" if settings.ui_detection else "TRIA_RIGHT",
-                     emboss=False)
-            if settings.ui_detection:
-                box.prop(settings, "joint_detect_tolerance_mm")
-                box.prop(settings, "joint_angle_tolerance_deg")
             row = box.row(align=True)
             action = row.row(align=True)
             action.enabled = len(selected) == 2
@@ -6789,80 +6852,152 @@ class FLATFAB_PT_main(Panel):
                 batch = row.row(align=True)
                 batch.enabled = len(selected) >= 2
                 batch.operator("flatfab.create_edge_insert_batch", text="批量边插", icon="AUTOMERGE_ON")
+            box.separator(factor=0.5)
+            box.prop(settings, "ui_detection", icon="TRIA_DOWN" if settings.ui_detection else "TRIA_RIGHT",
+                     emboss=False)
+            if settings.ui_detection:
+                box.prop(settings, "joint_detect_tolerance_mm")
+                box.prop(settings, "joint_angle_tolerance_deg")
 
-            if scene.flatfab_joints:
-                if any(not r.joint_state for r in scene.flatfab_joints):
-                    box.operator("flatfab.regenerate_all_joints", text="升级旧连接 · 全部重算", icon="FILE_REFRESH")
-                box, records_open = self.fold_header(box, settings, "ui_fold_joint_records",
-                                                      f"连接记录  ({len(scene.flatfab_joints)})", "LINKED")
-                if records_open:
-                    for record in scene.flatfab_joints:
-                        sub = box.box()
-                        row = sub.row(align=True)
-                        type_name = {"LATCH":"可拆卸连接","WEDGE":"楔形锁紧","SLIDE":"滑轨插槽","KEY":"独立插销","EDGE_INSERT":"边插", "CROSS":"十字插", "EDGE_CONNECT":"边连接", "H_CLASP":"h 扣插", "THROUGH":"贯穿"}.get(record.joint_type, record.joint_type)
-                        arrow = "→" if record.joint_type in {"EDGE_INSERT", "THROUGH"} else "↔"
-                        row.label(text=type_name + "  " + f" {arrow} ".join(_names(record)))
-                        row = sub.row(align=True)
-                        op = row.operator("flatfab.load_joint_params", text="载入"); op.joint_id = record.joint_id
-                        op = row.operator("flatfab.apply_joint_params", text="应用"); op.joint_id = record.joint_id
-                        op = row.operator("flatfab.regenerate_joint", text="重算", icon="FILE_REFRESH"); op.joint_id = record.joint_id
-                        row = sub.row(align=True)
-                        op = row.operator("flatfab.clear_joint_geometry", text="清除几何"); op.joint_id = record.joint_id
-                        op = row.operator("flatfab.delete_joint", text="", icon="TRASH"); op.joint_id = record.joint_id
-
-                    row = box.row(align=True)
-                    row.operator("flatfab.regenerate_all_joints", text="重算全部", icon="FILE_REFRESH")
-                    row.operator("flatfab.clear_joint_geometry", text="清除全部几何")
-                    box.operator("flatfab.delete_all_joints", text="删除全部连接定义", icon="TRASH")
-
-        # 3. Flatten
-        box, opened = self.fold_header(layout, settings, "ui_fold_flatten", "03   展平 · 1:1", "MODIFIER")
-        if opened:
-
+        box=_section(layout,"assembly","装配检查","VIEWZOOM",True)
+        if box is not None:
             row=box.row(align=True)
-            row.prop(settings,"travel_check")
+            row.prop(settings,"travel_check",text="抽出距离")
+            row.operator("flatfab.assembly",text="查干涉",icon="ZOOM_SELECTED")
             if settings.travel_check:
-                row.prop(settings,"travel_axis",text="")
-                row.prop(settings,"travel_steps")
-            box.prop(settings, "projection_mode")
-            row = box.row(align=True); row.prop(settings, "angle_tolerance", text="角差 °"); row.prop(settings, "plane_tolerance_mm", text="面差")
-            row = box.row(align=True)
-            row.prop(settings, "use_modifiers", text="含修改器")
-            row.prop(settings, "long_side_horizontal", text="长边水平")
-            row = box.row(align=True)
-            row.prop(settings,"clear_before_build")
-            row.prop(settings,"include_accessories")
-            action = box.row()
+                _duo(box,settings,"travel_axis","travel_steps","方向","采样")
+            _duo(box,settings,"min_web","min_hole","最窄留料","最小孔宽")
+            if settings.findings and settings.findings!="[]":
+                issues=json.loads(settings.findings)
+                idx=settings.finding_index%len(issues)
+                nav=box.row(align=True)
+                nav.operator("flatfab.find_issue",text="",icon="TRIA_LEFT").delta=-1
+                nav.operator("flatfab.find_issue",text=f"{idx+1}/{len(issues)} {issues[idx][2]}").delta=0
+                nav.operator("flatfab.find_issue",text="",icon="TRIA_RIGHT").delta=1
+
+        if not scene.flatfab_joints:
+            return
+        box=_section(layout,"records","连接记录","LINKED",note=str(len(scene.flatfab_joints)))
+        if box is not None:
+            row=box.row(align=True)
+            row.prop(settings,"record_search",text="",icon="VIEWZOOM")
+            row.prop(settings,"record_selected",text="仅选中",toggle=True)
+            records=list(_matching_records(scene,selected))
+            if not records:
+                box.label(text="没有匹配的连接")
+            for record,code,mode,names in records:
+                row=box.row(align=True)
+                row.operator("flatfab.focus_joint",text=" ".join(filter(None,(code,mode," ↔ ".join(names)))),
+                             icon="RESTRICT_SELECT_OFF",emboss=False).joint_id=record.joint_id
+                row=box.row(align=True)
+                for op,label,icon in [("load_joint_params","载入","NONE"),("apply_joint_params","应用","NONE"),
+                                      ("regenerate_joint","重算","NONE"),("clear_joint_geometry","","MOD_BOOLEAN"),
+                                      ("delete_joint","","TRASH")]:
+                    row.operator("flatfab."+op,text=label,icon=icon).joint_id=record.joint_id
+                box.separator(factor=.4)
+        box=_section(layout,"batch","全部连接管理","TOOL_SETTINGS")
+        if box is not None:
+            box.operator("flatfab.regenerate_all_joints",text="升级旧连接 · 全部重算",icon="FILE_REFRESH")
+            row=box.row(align=True)
+            row.operator("flatfab.clear_joint_geometry",text="清除全部几何")
+            row.operator("flatfab.delete_all_joints",text="删除全部",icon="TRASH")
+
+    def draw_layout(self,context,settings,flats):
+        layout=self.layout
+        box=_section(layout,"sheet","板材与间距","MESH_GRID",True)
+        if box is not None:
+            row=box.row(align=True)
+            row.prop(settings,"use_sheet_size",text="按板材尺寸")
+            if settings.use_sheet_size:
+                row.prop(settings,"multi_sheet",text="多张排版")
+                _duo(box,settings,"sheet_width_mm","sheet_height_mm","宽","高")
+                _duo(box,settings,"sheet_margin_mm","gap_mm","边距","间距")
+            else:
+                _duo(box,settings,"row_width_mm","gap_mm","行宽","间距")
+            if _multi(settings):
+                _duo(box,settings,"contour_nesting","reuse_offcut","轮廓嵌套","优先余料")
+                if settings.reuse_offcut:
+                    _duo(box,settings,"offcut_w","offcut_h")
+            else:
+                box.prop(settings,"square_packing",text="自动估算方形行宽")
+            _duo(box,settings,"sort_mode","allow_rotate_90","","允许旋转")
+        box=_section(layout,"flatten","展平与更新","MODIFIER",True,note="1:1")
+        if box is not None:
+            _duo(box,settings,"use_modifiers","include_accessories","含修改器","带配件")
+            box.prop(settings,"clear_before_build",text="重新展平时清空旧排版")
+            box.prop(settings,"show_projection",text="投影与识别",emboss=False,icon="TRIA_DOWN" if settings.show_projection else "TRIA_RIGHT")
+            if settings.show_projection:
+                box.prop(settings,"projection_mode")
+                _duo(box,settings,"angle_tolerance","plane_tolerance_mm","角差 °","面差")
+                box.prop(settings,"long_side_horizontal",text="长边水平")
+            action=box.row(align=True)
             action.operator("flatfab.flatten_selected", text="展平", icon="MODIFIER").refresh = False
             action.operator("flatfab.flatten_selected", text="原位更新", icon="FILE_REFRESH").refresh = True
+
+            if flats:
+                row=box.row(align=True)
+                row.operator("flatfab.flatten_selected",text="更新变化件").changed_only=True
+                row.operator("flatfab.flatten_selected",text="更新全部").sync_all=True
+
+        box=_section(layout,"pack","方向与重排","ORIENTATION_GLOBAL",True)
+        if box is not None:
             row=box.row(align=True)
-            row.operator("flatfab.flatten_selected",text="更新变化件").changed_only=True
-            row.operator("flatfab.flatten_selected",text="更新全部").sync_all=True
-
-        # 4. Transform / lock
-        box, opened = self.fold_header(layout, settings, "ui_fold_transform", "04   旋转、镜像与锁组", "ORIENTATION_GLOBAL")
-        if opened:
-            row = box.row(align=True)
-            op=row.operator("flatfab.rotate_selected_90", text="+90°"); op.direction="CCW"
-            op=row.operator("flatfab.rotate_selected_90", text="-90°"); op.direction="CW"
-            op=row.operator("flatfab.mirror_selected", text="镜像 X"); op.axis="X"
-            op=row.operator("flatfab.mirror_selected", text="镜像 Y"); op.axis="Y"
-            box.separator()
-            box.prop(settings, "use_lock_groups")
+            row.operator("flatfab.select_layout",text="选中排版")
+            row.operator("flatfab.rotate_selected_90",text="+90°").direction="CCW"
+            row.operator("flatfab.rotate_selected_90",text="−90°").direction="CW"
+            row=box.row(align=True)
+            row.operator("flatfab.mirror_selected",text="镜像 X").axis="X"
+            row.operator("flatfab.mirror_selected",text="镜像 Y").axis="Y"
+            row=box.row(align=True)
+            row.prop(settings,"use_lock_groups",text="锁组排版")
             if settings.use_lock_groups:
-                box.prop(settings, "use_name_lock_groups")
-                if settings.use_name_lock_groups:
-                    box.label(text="命名示例：Left_lock1 / Right_lock1", icon="INFO")
-                row=box.row(align=True); row.prop(settings,"lock_group_name", text="组"); row.operator("flatfab.assign_lock_group", text="连接")
-                box.operator("flatfab.clear_lock_group", text="解除手动锁组")
-
-        # 5. Layout
-        box, opened = self.fold_header(layout, settings, "ui_fold_layout", "05   板材排版", "MESH_GRID")
-        if opened:
+                row.prop(settings,"use_name_lock_groups",text="按名称识别")
+                row=box.row(align=True)
+                row.prop(settings,"lock_group_name",text="组")
+                row.operator("flatfab.assign_lock_group",text="锁定")
+                row.operator("flatfab.clear_lock_group",text="解除")
             row=box.row(align=True)
             row.operator("flatfab.repack_preserve", text="保留方向", icon="CON_LOCLIKE")
             row.operator("flatfab.repack", text="自动重排", icon="FILE_REFRESH")
-            box.operator("flatfab.select_layout", icon="RESTRICT_SELECT_OFF")
+
+            if settings.use_sheet_size:
+                row=box.row(align=True)
+                row.operator("flatfab.update_sheet",text="更新边框")
+                row.operator("flatfab.utilization",text="统计利用率")
+                if settings.usage_report:
+                    box.prop(settings,"show_usage",toggle=True)
+                    if settings.show_usage:
+                        for line in json.loads(settings.usage_report):
+                            box.label(text=line)
+            if flats:
+                bounds=world_xy_bounds_mm(context.scene,flats)
+                if bounds:
+                    w,h=bounds[2]-bounds[0],bounds[3]-bounds[1]
+                    box.label(text=f"排版范围  {w:.1f} × {h:.1f} mm")
+        box=_section(layout,"manage","输出集合与清理","OUTLINER_COLLECTION")
+        if box is not None:
+            box.prop(settings,"output_collection")
+            box.prop(settings,"prefix")
+            box.operator("flatfab.clear_layout", icon="TRASH")
+
+    def draw_output(self,context,settings,flats):
+        layout=self.layout
+        box=_section(layout,"format","页面与补偿","DOCUMENTS",True,note=f"{len(flats)} 件")
+        if box is not None:
+            box.row(align=True).prop(settings,"export_format",expand=True)
+            _duo(box,settings,"export_scope","export_page_mode","","")
+            if settings.export_page_mode=="SHEET":
+                _duo(box,settings,"sheet_width_mm","sheet_height_mm","宽","高")
+                if _multi(settings):
+                    box.label(text="总览含板间距，分张请用 ZIP",icon="INFO")
+            else:
+                box.prop(settings,"export_margin_mm")
+            _duo(box,settings,"use_kerf","kerf_mm","切缝补偿","全宽")
+            if settings.use_kerf:
+                box.prop(settings,"stock_kerf",text="读取各板材料切缝")
+                box.label(text="加工软件中请关闭重复补偿",icon="INFO")
+        box=_section(layout,"labels","编号与雕刻","SORTALPHA")
+        if box is not None:
             row = box.row(align=True)
             row.prop(settings,"number_prefix", text="前缀")
             row.operator("flatfab.number", icon="SORTALPHA")
@@ -6871,62 +7006,18 @@ class FLATFAB_PT_main(Panel):
                 active = _source(active)
             if active and active.get(PART_CODE):
                 box.label(text=f"{active[PART_CODE]}   {active.name}")
-            box.prop(settings, "use_sheet_size")
-            if settings.use_sheet_size:
-                box.prop(settings,"multi_sheet")
-                row=box.row(align=True); row.prop(settings,"sheet_width_mm"); row.prop(settings,"sheet_height_mm")
-                if _multi(settings):
-                    box.prop(settings,"contour_nesting")
-                box.prop(settings,"sheet_margin_mm")
-                row = box.row(align=True)
-                row.operator("flatfab.utilization", text="统计利用率", icon="LINENUMBERS_ON")
-                if settings.usage_report:
-                    row.prop(settings,"show_usage",toggle=True)
-                    if settings.show_usage:
-                        for line in json.loads(settings.usage_report):
-                            box.label(text=line)
-                box.operator("flatfab.update_sheet", icon="MESH_GRID")
-            else:
-                box.prop(settings,"row_width_mm")
             row = box.row(align=True)
-            row.prop(settings,"gap_mm", text="间距")
-            if not _multi(settings):
-                row.prop(settings,"square_packing", text="方形拼板")
-            if settings.square_packing and not _multi(settings):
-                box.label(text="方形拼板会自动估算接近 1:1 的行宽", icon="INFO")
-            if _multi(settings):
-                box.prop(settings,"reuse_offcut")
-                if settings.reuse_offcut:
-                    row=box.row(align=True)
-                    row.prop(settings,"offcut_w")
-                    row.prop(settings,"offcut_h")
-            box.prop(settings,"sort_mode")
-            box.prop(settings,"allow_rotate_90")
-            collection=bpy.data.collections.get(settings.output_collection)
-            objs=generated_objects(collection) if collection else []
-            if objs:
-                bounds=world_xy_bounds_mm(scene, objs)
-                if bounds:
-                    box.label(text=f"当前布局：{len(objs)} 件 / {bounds[2]-bounds[0]:.1f} × {bounds[3]-bounds[1]:.1f} mm")
+            row.prop(settings,"export_sheet_border", text="板材边框")
+            row.prop(settings,"export_labels", text="零件标注")
+            if settings.export_labels:
+                box.prop(settings,"label_mode")
+                box.prop(settings,"joint_labels")
+                box.prop(settings,"label_size_mm")
+                if settings.export_format == "PDF":
+                    box.label(text="PDF 中文标签可能缺字", icon="INFO")
 
-        # 6. Export
-        box, opened = self.fold_header(layout, settings, "ui_fold_export", "06   导出刀线", "EXPORT")
-        if opened:
-            box.row(align=True).prop(settings,"export_format", expand=True)
-            row = box.row(align=True)
-            row.prop(settings,"use_kerf")
-            row.prop(settings,"kerf_mm",text="全宽")
-            if settings.use_kerf:
-                box.label(text="请关闭加工软件的切缝补偿", icon="INFO")
-            box.prop(settings,"export_scope")
-            box.prop(settings,"export_page_mode")
-            if _multi(settings):
-                box.label(text="总览含全部选定板张与间隔", icon="INFO")
-            if settings.export_page_mode == "SHEET":
-                box.label(text=f"页面：{settings.sheet_width_mm:g} × {settings.sheet_height_mm:g} mm")
-                box.label(text="保留当前 XY 坐标", icon="INFO")
-            else:
-                box.prop(settings,"export_margin_mm")
+        box=_section(layout,"layers","加工图层与线宽","RENDERLAYERS")
+        if box is not None:
             if settings.export_format in {"SVG","DXF"}:
                 box.prop(settings,"split_cuts")
                 if settings.split_cuts:
@@ -6958,48 +7049,21 @@ class FLATFAB_PT_main(Panel):
                         row.operator("flatfab.line",text="载入").action="LOAD"
                         row.operator("flatfab.line",text="",icon="X").action="REMOVE"
             box.prop(settings,"export_line_width_mm")
-            row = box.row(align=True)
-            row.prop(settings,"export_sheet_border", text="板材边框")
-            row.prop(settings,"export_labels", text="零件标注")
-            if settings.export_labels:
-                box.prop(settings,"label_mode")
-                box.prop(settings,"joint_labels")
-                box.prop(settings,"label_size_mm")
-                if settings.export_format == "PDF":
-                    box.label(text="PDF 中文标签可能缺字", icon="INFO")
-            row = box.row(align=True)
-            box.prop(settings,"bill_group")
-            limits=box.row(align=True)
-            limits.prop(settings,"min_hole")
-            limits.prop(settings,"min_web")
-            row.operator("flatfab.preflight", text="检查刀线", icon="CHECKMARK")
-            row.operator("flatfab.bom", text="BOM")
-            row.operator("flatfab.export_layout", text="总览" if _multi(settings) else "导出", icon="EXPORT")
+
+        box=_section(layout,"checks","检查与导出","EXPORT",True)
+        if box is not None:
+            _duo(box,settings,"min_hole","min_web","最小孔宽","最窄留料")
+            row=box.row(align=True)
+            row.operator("flatfab.preflight",text="检查刀线",icon="CHECKMARK")
+            row.operator("flatfab.update_uv",text="更新 UV",icon="UV_DATA")
+            row=box.row(align=True)
+            row.operator("flatfab.bom",text="BOM 清单")
+            row.prop(settings,"bill_group",text="合并同件")
+            row=box.row(align=True)
+            row.scale_y=1.12
+            row.operator("flatfab.export_layout",text=("总览 " if _multi(settings) else "导出 ")+settings.export_format,icon="EXPORT")
             if settings.use_sheet_size:
-                box.operator("flatfab.batch_export",icon="PACKAGE")
-
-        # 7. UV
-        box, opened = self.fold_header(layout, settings, "ui_fold_uv", "07   UV 同步", "UV_DATA")
-        if opened:
-            box.label(text=f"UV 图层：{UV_MAP_NAME}")
-            box.label(text="按完整导出画布映射，请保留画布尺寸", icon="INFO")
-            col=box.column(align=True); col.operator("flatfab.update_uv", icon="UV_DATA")
-
-        # 8. Manage
-        box, opened = self.fold_header(layout, settings, "ui_fold_manage", "08   输出管理", "OUTLINER_COLLECTION")
-        if opened:
-            box.prop(settings,"output_collection")
-            box.prop(settings,"prefix")
-            box.operator("flatfab.clear_layout", icon="TRASH")
-
-        if scene.flatfab_last_result:
-            info, opened = self.fold_header(layout, settings, "ui_results", "最近操作", "INFO")
-            if not opened:
-                return
-            width = max(12, int(context.region.width / (15 * context.preferences.system.ui_scale)) - 3)
-            text = scene.flatfab_last_result
-            for start in range(0, len(text), width):
-                info.label(text=text[start:start + width])
+                row.operator("flatfab.batch_export",text="分张 ZIP",icon="PACKAGE")
 
 
 classes = (
@@ -7051,6 +7115,7 @@ classes = (
     FLATFAB_OT_update_uv,
     FLATFAB_OT_clear_layout,
     FLATFAB_OT_export_layout,
+    FLATFAB_OT_focus_joint,
     FLATFAB_PT_main,
 )
 

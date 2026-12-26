@@ -659,3 +659,27 @@ a.select_set(True)
 assert f.flatten_selected()=={'CANCELLED'}
 assert f.preflight()=={'FINISHED'}
 print("RECOVERY PASS")
+s,p,a,b=trial('KEY')
+p.workflow='JOINTS'
+r=s.flatfab_joints[0]
+r.pair_number=41
+p.record_search="j041"
+assert len(list(m._matching_records(s,set())))==1
+p.record_selected=True
+assert not list(m._matching_records(s,set()))
+assert len(list(m._matching_records(s,{a.name})))==1
+p.record_search='独立插销'
+assert len(list(m._matching_records(s,{b.name})))==1
+a.name='NewName'
+p.record_search='newname'
+assert len(list(m._matching_records(s,{b.name})))==1
+p.joint_type='EDGE_INSERT'
+bpy.ops.object.select_all(action="DESELECT")
+assert f.focus_joint(joint_id=r.joint_id)=={'FINISHED'}
+assert set(bpy.context.selected_objects)=={a,b} and p.joint_type=='KEY'
+p.pin_width=9
+for page in ('PARTS','JOINTS','LAYOUT','OUTPUT'):
+ p.workflow=page
+ assert p.pin_width==9
+assert f.create_joint()=={'FINISHED'} and len(s.flatfab_joints)==1
+print('WORKFLOW UI PASS')
