@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 4)
+ADDON_VERSION = (2, 1, 5)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2267,6 +2267,70 @@ def _part_label(part, settings):
     if not code or settings.label_mode == "NAME":
         return part["source"]
     return code if settings.label_mode == "CODE" else code+" "+part["source"]
+
+
+
+def _csv_text(value):
+    value = str(value).replace(chr(10)," ").replace(chr(13)," ")
+    return "'"+value if value.lstrip().startswith(("=","+","-","@")) else value
+
+
+def _bill(scene, objects):
+    import csv
+    import io
+    if not objects:
+        raise RuntimeError("没有可导出的零件")
+    p = scene.flatfab_settings
+    _check_output(scene, objects)
+    paths = _manufacturing_data(scene, objects)
+    nominal = export_object_data(scene,objects)
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["板张","编号","源板件","材料","厚度_mm","展开宽_mm","展开高_mm","数量",
+                     "净面积_mm²","刀路长_mm","内孔数","连接数"])
+    rows = []
+    for obj,part,path in zip(objects,nominal,paths):
+        source = _source(obj)
+        stock, thickness = _stock_key(scene,obj)
+        length = sum(math.dist(a,b) for chain in path["chains"] for a,b in zip(chain,chain[1:]))
+        holes = sum(d%2 for d in _contour_depths(part["chains"]))
+        connections = sum(source in _ends(r) for r in scene.flatfab_joints)
+        sheet = _sheet_index(p,part["bbox"])+1 if p.use_sheet_size else ""
+        rows.append([sheet,_csv_text(part["code"]),_csv_text(source.name),_csv_text(stock),thickness,
+                     round(float(obj[WIDTH_TAG]),3),round(float(obj[HEIGHT_TAG]),3),1,
+                     round(_net_area(part),3),round(length,3),holes,connections])
+    writer.writerows(sorted(rows))
+    return output.getvalue().encode("utf-8-sig")
+
+
+def _export_targets(context):
+    p = context.scene.flatfab_settings
+    col = bpy.data.collections.get(p.output_collection)
+    items = generated_objects(col) if col else []
+    if p.export_scope == "SELECTED":
+        selected = set(context.selected_objects)
+        items = [o for o in items if o in selected or _source(o) in selected]
+    return items
+
+
+class FLATFAB_OT_bom(Operator,ExportHelper):
+    bl_idname = "flatfab.bom"
+    bl_label = "导出材料清单"
+    filename_ext = ".csv"
+    filter_glob: StringProperty(default="*.csv",options={"HIDDEN"})
+
+    def execute(self,context):
+        try:
+            context.view_layer.update()
+            objects = _export_targets(context)
+            content = _bill(context.scene,objects)
+            with open(bpy.path.ensure_ext(self.filepath,".csv"),"wb") as out:
+                out.write(content)
+        except Exception as exc:
+            self.report({"ERROR"},str(exc)[:240])
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"已导出 {len(objects)} 件材料清单")
+        return {"FINISHED"}
 
 
 
@@ -5249,11 +5313,7 @@ class FLATFAB_OT_export_layout(Operator, ExportHelper):
             self.report({"ERROR"}, "找不到输出 Collection")
             return {"CANCELLED"}
 
-        objects = generated_objects(collection)
-        if settings.export_scope == "SELECTED":
-            selected = set(context.selected_objects)
-            objects = [obj for obj in objects if obj in selected]
-
+        objects = _export_targets(context)
         if not objects:
             self.report({"ERROR"}, "没有符合导出范围的 FlatFab 展平对象")
             return {"CANCELLED"}
@@ -5624,6 +5684,7 @@ class FLATFAB_PT_main(Panel):
                     box.label(text="PDF 中文标签可能缺字", icon="INFO")
             row = box.row(align=True)
             row.operator("flatfab.preflight", text="检查刀线", icon="CHECKMARK")
+            row.operator("flatfab.bom", text="BOM")
             row.operator("flatfab.export_layout", text="导出", icon="EXPORT")
 
         # 7. UV
@@ -5675,6 +5736,7 @@ classes = (
     FLATFAB_OT_apply_joint_params,
     FLATFAB_OT_flatten_selected,
     FLATFAB_OT_number,
+    FLATFAB_OT_bom,
     FLATFAB_OT_utilization,
     FLATFAB_OT_set_stock,
     FLATFAB_OT_repack,

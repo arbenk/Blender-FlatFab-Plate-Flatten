@@ -100,3 +100,12 @@ with tempfile.TemporaryDirectory() as tmp:
     dx=path.read_text(encoding='utf8').split('ENTITIES')[1]
     assert dx.index('CUT_INNER')<dx.index('CUT_OUTER')
 print('LAYERS PASS')
+import csv,io
+with tempfile.TemporaryDirectory() as tmp:
+    path=pathlib.Path(tmp)/'清单.csv'
+    assert f.bom(filepath=str(path))=={'FINISHED'}
+    rows=list(csv.reader(io.StringIO(path.read_text(encoding='utf-8-sig'))))
+    assert len(rows)==3 and {r[1] for r in rows[1:]}=={'A001','A002'}
+    assert abs(sum(float(r[8]) for r in rows[1:])-3525)<.01
+    assert m._csv_text('=SUM(A1)')=="'=SUM(A1)"
+print('BOM PASS')
