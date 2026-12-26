@@ -55,3 +55,9 @@ assert before==[o.matrix_world for o in flats()]
 p.sheet_width_mm=100
 assert f.repack()=={'FINISHED'}
 print('MULTI PASS')
+assert f.utilization()=={'FINISHED'}
+report=m._sheet_report(s,flats())
+assert abs(sum(x['area'] for x in report.values())-9000)<.1
+assert '30.0%' in p.usage_report
+assert m._net_area({'chains':[[(0,0),(10,0),(10,10),(0,10),(0,0)],[(2,2),(4,2),(4,4),(2,4),(2,2)]]})==96
+print('AREA PASS')

@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 0)
+ADDON_VERSION = (2, 1, 1)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2188,6 +2188,58 @@ def _pages(scene, objects, data):
     return pages
 
 
+def _net_area(part):
+    depths = _contour_depths(part["chains"])
+    return sum((-1 if d % 2 else 1)*abs(_poly_area2(c[:-1]))
+               for d,c in zip(depths,part["chains"]))
+
+
+def _sheet_report(scene, objects):
+    p = scene.flatfab_settings
+    if not objects or not p.use_sheet_size:
+        raise RuntimeError("请先按板材尺寸排版")
+    _check_output(scene, objects)
+    _manufacturing_data(scene,objects)
+    pages = _pages(scene, objects, export_object_data(scene,objects))
+    if not _multi(p) and set(pages) != {0}:
+        raise RuntimeError("超出单张板材，请启用多张排版")
+    gross = p.sheet_width_mm*p.sheet_height_mm
+    for page in pages.values():
+        page["area"] = sum(_net_area(d) for d in page["parts"])
+        page["rate"] = page["area"]/gross*100
+    return pages
+
+
+class FLATFAB_OT_utilization(Operator):
+    bl_idname = "flatfab.utilization"
+    bl_label = "计算材料利用率"
+    bl_description = "按当前排版统计零件净面积，扣除孔洞，不包含切缝补偿"
+
+    def execute(self,context):
+        scene = context.scene
+        p = scene.flatfab_settings
+        collection = bpy.data.collections.get(p.output_collection)
+        context.view_layer.update()
+        try:
+            pages = _sheet_report(scene, generated_objects(collection) if collection else [])
+        except Exception as exc:
+            p.usage_report = ""
+            self.report({"WARNING"}, str(exc))
+            return {"CANCELLED"}
+        avg = sum(v["rate"] for v in pages.values())/len(pages)
+        total = sum(v["area"] for v in pages.values())/1e6
+        header = f"{len(pages)} 张 · {avg:.1f}% · {total:.4f} m²"
+        lines = [header]
+        for i,page in sorted(pages.items()):
+            name,thick = page["stock"]
+            lines.append(f"{i+1:02}  {name} {thick:g}mm  ·  {len(page['parts'])} 件  ·  {page['rate']:.1f}%")
+        p.usage_report = json.dumps(lines,ensure_ascii=False)
+        scene.flatfab_last_result = " / ".join(lines)
+        self.report({"INFO"}, header)
+        return {"FINISHED"}
+
+
+
 def _pack_many(scene, objects, preserve=False, initial=False):
     p = scene.flatfab_settings
     factor = bu_to_mm(scene, 1.0)
@@ -4007,6 +4059,8 @@ class FLATFAB_PG_Settings(PropertyGroup):
         soft_max=5000.0,
         precision=1,
     )
+    usage_report: StringProperty(options={"SKIP_SAVE"})
+    show_usage: BoolProperty(name="上次统计",default=True)
     multi_sheet: BoolProperty(name="多张分材排版", default=False,
                               description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
@@ -5324,6 +5378,13 @@ class FLATFAB_PT_main(Panel):
                 box.prop(settings,"multi_sheet")
                 row=box.row(align=True); row.prop(settings,"sheet_width_mm"); row.prop(settings,"sheet_height_mm")
                 box.prop(settings,"sheet_margin_mm")
+                row = box.row(align=True)
+                row.operator("flatfab.utilization", text="统计利用率", icon="LINENUMBERS_ON")
+                if settings.usage_report:
+                    row.prop(settings,"show_usage",toggle=True)
+                    if settings.show_usage:
+                        for line in json.loads(settings.usage_report):
+                            box.label(text=line)
                 box.operator("flatfab.update_sheet", icon="MESH_GRID")
             else:
                 box.prop(settings,"row_width_mm")
@@ -5420,6 +5481,7 @@ classes = (
     FLATFAB_OT_load_joint_params,
     FLATFAB_OT_apply_joint_params,
     FLATFAB_OT_flatten_selected,
+    FLATFAB_OT_utilization,
     FLATFAB_OT_set_stock,
     FLATFAB_OT_repack,
     FLATFAB_OT_repack_preserve,

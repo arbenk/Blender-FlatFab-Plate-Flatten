@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v2.1.0**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v2.1.1**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ![Blender 中的 FlatFab 侧栏与分解展示的样件，前后隔板各有三个插齿，底板有六个圆角槽](docs/images/flatfab.png)
 
@@ -21,6 +21,10 @@
 ## 2.1.0 · 多板材自动排版
 
 在「板材排版」启用「按板材尺寸排版 → 多张分材排版」，设置单张规格后自动重排。同一材料名、同一实测厚度的零件可共用一张。已有实体可在「材料与试片」标记材料名，未标记时取活动材质名。不同颜色请使用不同材料名。各张从左到右间隔 20 mm，总览和 UV 共用完整画布。单件或锁组过大时保留原排版。
+
+## 2.1.1 · 材料利用率
+
+按板材尺寸排版后点击「统计利用率」。按净轮廓面积除以整张面积统计，扣除孔洞，忽略切缝补偿。面板显示各张与整体上次统计，改变布局后请重新统计。
 
 ## 第一个项目 · 两块隔板和一块底板
 
