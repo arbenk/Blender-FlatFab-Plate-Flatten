@@ -133,3 +133,28 @@ with tempfile.TemporaryDirectory() as tmp:
                 if fmt=='PDF':
                     assert raw.startswith(b'%PDF')
 print('BATCH PASS')
+s=bpy.data.scenes.new("Features")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection='FeaturesLayout'
+p.export_page_mode='CONTENT'
+o=plate("Stock",(100,70,3),(0,0,0))
+def select_stock():
+ bpy.ops.object.select_all(action='DESELECT')
+ o.select_set(True)
+ bpy.context.view_layer.objects.active=o
+for kind in ('CIRCLE','RECT','ROUND','SLOT','CUSTOM','SINK'):
+ p.hole_kind=kind
+ p.hole_nx=2
+ p.hole_dx=20
+ assert f.holes()=={'FINISHED'} and m._holes_ready(s,o)
+ assert len(o.modifiers)==1
+assert f.flatten_selected()=={'FINISHED'}
+select_stock()
+p.hole_dx=30
+assert f.holes()=={'FINISHED'}
+assert f.sync_project()=={'FINISHED'}
+select_stock()
+assert f.holes(action='DELETE')=={'FINISHED'} and not o.modifiers
+print('HOLES PASS')

@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (2, 1, 6)
+ADDON_VERSION = (2, 2, 0)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1759,6 +1759,8 @@ def _check_connections(scene, objects, check_outline=True):
     targets = set(objects) - {None}
     if check_outline:
         for obj in targets:
+            if not _holes_ready(scene,obj) or (obj.get("ff_hole_id") and not scene.flatfab_settings.use_modifiers):
+                raise RuntimeError(f"{obj.name} 请启用含修改器并同步孔组")
             if obj.get(OUTLINE_RADIUS) and not scene.flatfab_settings.use_modifiers:
                 raise RuntimeError("轮廓圆角需要启用「含修改器」")
             if not _outline_ready(obj, scene):
@@ -2951,6 +2953,7 @@ def export_object_data(scene, objects):
         data.append(
             {
                 "name": obj.name,
+                "marks": _mark_positions(scene,obj),
                 "code": _source(obj).get(PART_CODE,"") if _source(obj) else "",
                 "source": _source_name(obj),
                 "chains": chains,
@@ -3202,6 +3205,9 @@ def export_svg(filepath, settings, object_data, page):
             f'fill="none" stroke="black" stroke-width="{stroke:.6f}" />'
         )
 
+    for part in object_data:
+        for x,y,r in part.get("marks",[]):
+            lines.append(f'<circle class="MARK" cx="{x+page["offset_x"]:.6f}" cy="{height-y-page["offset_y"]:.6f}" r="{r:.6f}" stroke="#2277dd" fill="none" stroke-width="{stroke:.6f}"/>')
     for layer, parts in _cut_groups(object_data,settings):
         color = "black"
         pen = stroke
@@ -3268,6 +3274,8 @@ def export_dxf(filepath, settings, object_data, page):
                        ("MARK",4),("SCORE",5),("GUIDE",9)])
     else:
         layers.append(("CUT",7))
+    if not settings.split_cuts and any(d.get("marks") for d in object_data):
+        layers.append(("MARK",4))
     add(dxf_pair(0, "TABLE")); add(dxf_pair(2, "LAYER")); add(dxf_pair(70, len(layers)))
     for layer_name, color in layers:
         add(dxf_pair(0, "LAYER"))
@@ -3294,6 +3302,12 @@ def export_dxf(filepath, settings, object_data, page):
         for d in parts:
             for chain in d["chains"]:
                 polyline(layer, chain)
+
+    for part in object_data:
+        for x,y,r in part.get("marks",[]):
+            add(dxf_pair(0,"CIRCLE")); add(dxf_pair(100,"AcDbEntity")); add(dxf_pair(8,"MARK"))
+            add(dxf_pair(100,"AcDbCircle")); add(dxf_pair(10,x+page["offset_x"]))
+            add(dxf_pair(20,y+page["offset_y"])); add(dxf_pair(40,r))
 
     if settings.export_sheet_border:
         w, h = page["width"], page["height"]
@@ -3517,6 +3531,169 @@ def _bevel_last(obj):
 OUTLINE_RADIUS = "ff_outline_radius_mm"
 OUTLINE_STATE = "ff_outline_state"
 OUTLINE_ID = "ff_outline_id"
+
+
+HOLES = "ff_hole_sets"
+HOLE_FIELDS = ("hole_kind","hole_x","hole_y","hole_w","hole_h","hole_r","hole_angle",
+               "hole_nx","hole_ny","hole_dx","hole_dy","hole_points","hole_mark")
+
+
+def _hole_records(obj):
+    return json.loads(obj.get(HOLES,"{}"))
+
+
+def _hole_profile(q):
+    kind = q["hole_kind"]
+    x,y = q["hole_w"]/2, q["hole_h"]/2
+    if kind in {"CIRCLE","SINK"}:
+        return [(x*math.cos(i*math.pi/24),x*math.sin(i*math.pi/24)) for i in range(48)]
+    if kind == "CUSTOM":
+        try:
+            points = [tuple(float(c) for c in pair.split(",")) for pair in q["hole_points"].split(";")]
+            if not 3 <= len(points) <= 256 or any(len(pt)!=2 or not all(map(math.isfinite,pt)) for pt in points):
+                raise ValueError()
+        except ValueError:
+            raise RuntimeError("自定义轮廓请填写 x,y;x,y;x,y 格式的坐标")
+        if points[0]==points[-1]:
+            points.pop()
+        if len(points)<3 or abs(_poly_area2(points))<0.0001 or len(set(points))!=len(points):
+            raise RuntimeError("轮廓退化或有重复点")
+        return points
+    rect = [(-x,-y),(x,-y),(x,y),(-x,y)]
+    if kind == "RECT":
+        return rect
+    r = min(x,y) if kind == "SLOT" else q["hole_r"]
+    if r > min(x,y):
+        raise RuntimeError("圆角超过短边的一半")
+    return [(pt.x,pt.y) for pt in _round_corners([Vector((a,b,0)) for a,b in rect],r)]
+
+
+def _hole_patterns(q, bounds):
+    poly = _hole_profile(q)
+    radians = math.radians(q["hole_angle"])
+    co,si = math.cos(radians),math.sin(radians)
+    for i in range(q["hole_nx"]):
+        for j in range(q["hole_ny"]):
+            x = q["hole_x"] + (i-(q["hole_nx"]-1)/2)*q["hole_dx"]
+            y = q["hole_y"] + (j-(q["hole_ny"]-1)/2)*q["hole_dy"]
+            pts = [(x+u*co-v*si,y+u*si+v*co) for u,v in poly]
+            mark = None
+            if q["hole_kind"]=="SINK":
+                if q["hole_mark"]<=q["hole_w"]:
+                    raise RuntimeError("沉头标记直径必须大于孔径")
+                mark = (x,y,q["hole_mark"]/2)
+            yield pts,mark
+
+
+def _hole_state(scene,obj):
+    return json.dumps([_plate_state(obj),scene.unit_settings.scale_length])
+
+
+def _replace_holes(scene,obj,records):
+    frame = joint_plate_frame(obj,scene,scene.flatfab_settings)
+    u,v,n = frame["u"],frame["v"],frame["n"]
+    fx,fy = zip(*frame["outer_2d"])
+    cx,cy = (min(fx)+max(fx))/2,(min(fy)+max(fy))/2
+    base = u*cx+v*cy+n*frame["center_d"]
+    scale = mm_to_bu(scene,1)
+    bounds = ((max(fx)-min(fx))/scale,(max(fy)-min(fy))/scale)
+    verts,faces,marks,loops = [],[],[],[]
+    for key,q in records.items():
+        for pts,mark in _hole_patterns(q,bounds):
+            if len(loops)>=256:
+                raise RuntimeError("单板最多 256 个孔")
+            for x,y in pts:
+                point = (cx+x*scale,cy+y*scale)
+                if not _frame_contains_2d(frame,point) or _frame_boundary_clearance_2d(frame,point)<scale*0.001:
+                    raise RuntimeError(f"第 {key} 组孔超出板材或落在已有孔内")
+            loops.append((str(len(loops)),[pts+[pts[0]]]))
+            if mark:
+                x,y,r = mark
+                local = obj.matrix_world.inverted() @ (base+scale*(x*u+y*v))
+                marks.append([*local,r])
+            points = [base+scale*(x*u+y*v) for x,y in pts]
+            a,b = _prism_geometry("孔",points,n,frame["thickness"]+4*_joint_epsilon(scene))
+            faces.extend(tuple(i+len(verts) for i in f) for f in b)
+            verts.extend(a)
+    _validate_outlines(loops)
+    previous = obj.get("ff_hole_id")
+    uid = uuid.uuid4().hex
+    if records:
+        try:
+            helper = _make_helper_mesh(scene,uid,obj,"DIFFERENCE","FF_Holes_"+obj.name,verts,faces)
+            _add_joint_boolean(obj,helper,uid,"DIFFERENCE","HOLES")
+        except Exception:
+            clear_joint_geometry(uid)
+            raise
+    if previous:
+        for mod in list(obj.modifiers):
+            if mod.type=="BOOLEAN" and mod.object and mod.object.get(JOINT_ID_TAG)==previous:
+                old = mod.object
+                obj.modifiers.remove(mod)
+                if old.parent == obj and old.users<=1:
+                    _remove_flat(old)
+    obj[HOLES] = json.dumps(records)
+    obj["ff_marks"] = json.dumps(marks)
+    obj["ff_hole_id"] = uid if records else ""
+    obj["ff_hole_state"] = _hole_state(scene,obj)
+    return len(loops)
+
+
+def _holes_ready(scene,obj):
+    uid = obj.get("ff_hole_id")
+    return not uid or (obj.get("ff_hole_state")==_hole_state(scene,obj) and
+                       any(m.type=="BOOLEAN" and m.object and m.object.parent==obj and m.show_viewport
+                           and m.object.get(JOINT_ID_TAG)==uid for m in obj.modifiers))
+
+
+def _mark_positions(scene,obj):
+    source = _source(obj)
+    rows = projection_rows_from_flat(obj)
+    if not source or not rows:
+        return []
+    results = []
+    for x,y,z,r in json.loads(source.get("ff_marks","[]")):
+        co = obj.matrix_world @ project_source_local_to_flat(rows,Vector((x,y,z)))
+        results.append((bu_to_mm(scene,co.x),bu_to_mm(scene,co.y),r))
+    return results
+
+
+class FLATFAB_OT_holes(Operator):
+    bl_idname = "flatfab.holes"
+    bl_label = "参数化开孔"
+    bl_options = {"UNDO"}
+    action: EnumProperty(items=(("APPLY","生成或更新",""),("LOAD","载入",""),("DELETE","移除","")))
+
+    def execute(self,context):
+        scene = context.scene
+        p = scene.flatfab_settings
+        selected = _selected_plates(context)
+        if len(selected)!=1:
+            self.report({"WARNING"},"请选择一块原板")
+            return {"CANCELLED"}
+        obj = selected[0]
+        context.view_layer.update()
+        sets = _hole_records(obj)
+        key = str(p.hole_group)
+        if self.action!="APPLY" and key not in sets:
+            self.report({"WARNING"},"该编号没有孔组")
+            return {"CANCELLED"}
+        if self.action=="LOAD":
+            for k,value in sets[key].items():
+                setattr(p,k,value)
+            return {"FINISHED"}
+        if self.action=="DELETE":
+            del sets[key]
+        else:
+            sets[key] = {k:getattr(p,k) for k in HOLE_FIELDS}
+        try:
+            count = _replace_holes(scene,obj,sets)
+        except Exception as exc:
+            self.report({"ERROR"},str(exc)[:200])
+            return {"CANCELLED"}
+        self.report({"INFO"},f"{obj.name} 共 {len(sets)} 组，{count} 孔。已有排版请同步工程")
+        return {"FINISHED"}
+
 
 
 def _outline_state(obj, scene):
@@ -4340,6 +4517,22 @@ class FLATFAB_PG_Settings(PropertyGroup):
     inner_width: FloatProperty(name="内孔线宽",default=0.1,min=0.001,precision=3)
     inner_aci: IntProperty(name="内孔色号",min=1,max=255,default=5)
     outer_aci: IntProperty(name="外框色号",min=1,max=255,default=1)
+    ui_holes: BoolProperty(default=False)
+    hole_group: IntProperty(name="孔组",min=1,default=1)
+    hole_kind: EnumProperty(name="孔型",items=(("CIRCLE","圆孔",""),("RECT","矩形",""),("ROUND","圆角矩形",""),
+                    ("SLOT","长圆孔",""),("SINK","沉头标记","通孔加 SVG/DXF 沉头标记"),("CUSTOM","自定义","")))
+    hole_x: FloatProperty(name="横移",default=0)
+    hole_y: FloatProperty(name="纵移",default=0)
+    hole_angle: FloatProperty(name="旋转 °",default=0)
+    hole_w: FloatProperty(name="宽",min=0.01,default=6)
+    hole_h: FloatProperty(name="高",min=0.01,default=4)
+    hole_mark: FloatProperty(name="沉头直径",min=0.01,default=10)
+    hole_r: FloatProperty(name="圆角",min=0.01,default=1)
+    hole_nx: IntProperty(name="列数",min=1,max=64,default=1)
+    hole_ny: IntProperty(name="行数",min=1,max=64,default=1)
+    hole_dx: FloatProperty(name="列距",min=0.01,default=12)
+    hole_dy: FloatProperty(name="行距",min=0.01,default=12)
+    hole_points: StringProperty(name="轮廓",default="-4,-3;4,-3;0,4")
     multi_sheet: BoolProperty(name="多张分材排版", default=False,
                               description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
@@ -5135,6 +5328,11 @@ class FLATFAB_OT_sync_project(Operator):
             step = "重算连接"
             joints = _sync_joints(context)
             context.view_layer.update()
+            step = "刷新开孔"
+            for obj in [o for o in scene.objects if o.get("ff_hole_id")]:
+                if not _holes_ready(scene,obj):
+                    _replace_holes(scene,obj,_hole_records(obj))
+            context.view_layer.update()
             step = "刷新圆角"
             plates = [obj for obj in scene.objects if obj.type == "MESH" and obj.get(OUTLINE_RADIUS)]
             for obj in plates:
@@ -5485,6 +5683,33 @@ class FLATFAB_PT_main(Panel):
                 if settings.use_kerf:
                     block.label(text=f"导出补偿全宽 {settings.kerf_mm:g} mm", icon="INFO")
 
+        box, opened = self.fold_header(layout, settings, "ui_holes", "参数化开孔", "MESH_CIRCLE")
+        if opened:
+            row = box.row(align=True)
+            row.prop(settings,"hole_group")
+            row.operator("flatfab.holes",text="载入").action="LOAD"
+            row.operator("flatfab.holes",text="",icon="TRASH").action="DELETE"
+            box.prop(settings,"hole_kind",text="")
+            if settings.hole_kind=="CUSTOM":
+                box.prop(settings,"hole_points",text="")
+            else:
+                row = box.row(align=True)
+                circle = settings.hole_kind in {"CIRCLE","SINK"}
+                row.prop(settings,"hole_w",text="直径" if circle else "宽")
+                if not circle:
+                    row.prop(settings,"hole_h")
+                if settings.hole_kind=="SINK":
+                    box.prop(settings,"hole_mark")
+                if settings.hole_kind=="ROUND":
+                    box.prop(settings,"hole_r")
+            for x,y in [("hole_x","hole_y"),("hole_nx","hole_ny"),("hole_dx","hole_dy")]:
+                row=box.row(align=True)
+                row.prop(settings,x)
+                row.prop(settings,y)
+            box.prop(settings,"hole_angle")
+            box.operator("flatfab.holes",text="生成 / 更新孔组").action="APPLY"
+
+
         # 2. Parametric joints
         box, opened = self.fold_header(layout, settings, "ui_fold_joints", "02   参数化连接", "MOD_BOOLEAN")
         if opened:
@@ -5759,6 +5984,7 @@ class FLATFAB_PT_main(Panel):
 
 classes = (
     FLATFAB_OT_set_scene_unit,
+    FLATFAB_OT_holes,
     FLATFAB_OT_outline,
     FLATFAB_OT_bevel,
     FLATFAB_OT_apply_solidify,
