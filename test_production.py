@@ -787,3 +787,60 @@ p.bevel_mm=0
 assert f.bevel()=={'FINISHED'} and a.modifiers.get("Manual")==manual
 assert m.BEVEL_NAME not in a.modifiers
 print("ZERO BEVEL PASS")
+
+# Keep camera/light, hidden meshes and previous previews out of placement bounds.
+s=bpy.data.scenes.new('SideLayout')
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection="SideLayout_test"
+p.export_page_mode="CONTENT"
+p.clear_before_build=True
+for kind in ('camera','light'):
+    getattr(bpy.ops.object,kind+'_add')(location=(10000,10000,10000))
+hidden=plate("Hidden",(100,200,4),(5000,0,0))
+hidden.hide_set(True)
+obstacle=plate('Other',(50,80,12),(200,30,0))
+a=plate('Panel',(100,60,3),(0,0,0))
+assert f.flatten_selected()=={'FINISHED'}
+col=bpy.data.collections[p.output_collection]
+def frame_bounds():
+    bpy.context.view_layer.update()
+    frame,=[o for o in col.objects if o.get(m.SHEET_TAG)]
+    assert frame.hide_select and frame.hide_render and not frame.data.polygons
+    frame_box=m.object_world_xy_bounds_bu(frame)
+    x0,y0,x1,y1=m.combined_world_xy_bounds_bu(m.generated_objects(col))
+    assert frame_box[0]<=x0 and frame_box[1]<=y0 and frame_box[2]>=x1 and frame_box[3]>=y1
+    return tuple(round(x,3) for x in frame_box)
+assert frame_bounds()==(245,-15,355,55),frame_bounds()
+flat,=m.generated_objects(col)
+data=m.export_object_data(s,[flat])
+assert tuple(round(x,3) for x in data[0]['bbox'])==(0,0,100,60),data
+for operator in (f.repack,f.repack_preserve,f.update_sheet):
+    assert operator()=={'FINISHED'}
+    assert frame_bounds()==(245,-15,355,55),frame_bounds()
+obstacle.location.x+=90
+assert f.flatten_selected(refresh=True)=={'FINISHED'}
+assert frame_bounds()[0]==335
+assert data[0]['chains']==m.export_object_data(s,[flat])[0]['chains']
+p.clear_before_build=False
+obstacle.select_set(True)
+flat.select_set(False)
+bpy.context.view_layer.objects.active=obstacle
+assert f.flatten_selected()=={'FINISHED'}
+assert len(m.generated_objects(col))==2
+assert frame_bounds()[0]==335
+m._check_lines(s,m.generated_objects(col))
+p.use_sheet_size=p.multi_sheet=True
+p.sheet_width_mm=120
+p.sheet_height_mm=100
+p.sheet_margin_mm=5
+p.export_page_mode="SHEET"
+assert f.repack()=={'FINISHED'}
+assert frame_bounds()==(335,-30,595,70),frame_bounds()
+assert len(m._sheet_report(s,m.generated_objects(col)))==2
+assert f.repack_preserve()=={'FINISHED'}
+assert frame_bounds()==(335,-30,595,70)
+assert f.preflight()=={'FINISHED'}
+assert f.update_uv()=={'FINISHED'}
+print("SIDE LAYOUT PASS")

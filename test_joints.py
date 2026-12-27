@@ -205,7 +205,7 @@ b.location.x += 250
 bpy.context.view_layer.update()
 assert abs(b.dimensions.x-60) < .001 and abs(b.dimensions.z-35) < .001
 check_export()
-old = {x.name:x.matrix_world.copy() for x in flats()}
+old = {x.name:m._layout_matrix(x) for x in flats()}
 p.joint_tooth_count = 4
 p.joint_extension_mm = -0.3
 p.joint_tolerance_width_only = False
@@ -221,7 +221,9 @@ with tempfile.TemporaryDirectory() as folder:
     assert not path.exists()
 blocked(f.update_uv)
 f.flatten_selected(sync_all=True)
-assert old == {x.name:x.matrix_world.copy() for x in flats()}
+# The assembly moved 250 mm onto the old layout. Only the display may shift.
+assert old == {x.name:m._layout_matrix(x) for x in flats()}
+assert m.combined_world_xy_bounds_bu(flats())[0] > m._model_bounds(bpy.context)[2]
 check_export()
 b.location.z += 50
 bpy.context.view_layer.update()

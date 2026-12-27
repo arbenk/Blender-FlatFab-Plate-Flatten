@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 8)
+ADDON_VERSION = (3, 0, 9)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2290,11 +2290,12 @@ def write_layout_uv_world_object(helper_obj, source_obj, flat_obj, rows, scene, 
     inv_source = source_obj.matrix_world.inverted_safe()
     width, height = page["width"], page["height"]
     ox, oy = page["offset_x"], page["offset_y"]
+    layout_matrix = _layout_matrix(flat_obj)
     for loop in mesh.loops:
         world_co = helper_obj.matrix_world @ mesh.vertices[loop.vertex_index].co
         local_co = inv_source @ world_co
         flat_local = project_source_local_to_flat(rows, local_co)
-        world_flat = flat_obj.matrix_world @ flat_local
+        world_flat = layout_matrix @ flat_local
         u = (bu_to_mm(scene, world_flat.x) + ox) / width
         v = (bu_to_mm(scene, world_flat.y) + oy) / height
         if modern_uv is not None:
@@ -2356,7 +2357,7 @@ def clear_generated(collection):
 def remove_sheet_preview(collection):
     previews = [obj for obj in collection.objects if obj.get(SHEET_TAG, False)]
     for obj in previews:
-        bpy.data.objects.remove(obj, do_unlink=True)
+        _remove_flat(obj)
     return len(previews)
 
 
@@ -2642,7 +2643,7 @@ def _aux_lines(scene,flat):
     for layer,coords in json.loads(obj.get("ff_lines","{}")).values():
         pts=[]
         for x,y in coords:
-            pt=flat.matrix_world @ Vector((mm_to_bu(scene,x),mm_to_bu(scene,y),0))
+            pt=_layout_matrix(flat) @ Vector((mm_to_bu(scene,x),mm_to_bu(scene,y),0))
             pts.append((bu_to_mm(scene,pt.x),bu_to_mm(scene,pt.y)))
         lines.append((layer,pts))
     return lines
@@ -3315,22 +3316,121 @@ def enabled_bevel_objects(objects):
     return result
 
 
+# Display placement is independent of sheet-local manufacturing coordinates.
+_VIEW_SHIFT = "ff_layout_view_shift"
+
+
+def _layout_matrix(obj):
+    matrix = obj.matrix_world.copy()
+    if _VIEW_SHIFT in obj:
+        dx, dy = obj[_VIEW_SHIFT]
+        matrix[0][3] -= dx
+        matrix[1][3] -= dy
+    return matrix
+
+
+def _show_at(obj, matrix, origin):
+    placed = matrix.copy()
+    placed[0][3] += origin.x
+    placed[1][3] += origin.y
+    obj.matrix_world = placed
+    # Store the actual float32 displacement so a distant model does not round
+    # sheet margins, marks or UV coordinates during a round trip.
+    obj[_VIEW_SHIFT] = [placed[i][3] - matrix[i][3] for i in (0, 1)]
+
+
+def _model_bounds(context):
+    depsgraph = context.evaluated_depsgraph_get()
+    points = []
+    for obj in context.visible_objects:
+        if obj.type != 'MESH' or any(obj.get(tag) for tag in (GENERATED_TAG, SHEET_TAG, JOINT_HELPER_TAG)):
+            continue
+        evaluated = obj.evaluated_get(depsgraph)
+        if evaluated.type != 'MESH' or not evaluated.data.polygons:
+            continue
+        points.extend(evaluated.matrix_world @ Vector(v) for v in evaluated.bound_box)
+    if points:
+        return min(v.x for v in points), min(v.y for v in points), max(v.x for v in points), max(v.y for v in points)
+
+
+def _repack_layout(scene, objects, preserve):
+    settings = scene.flatfab_settings
+    saved = [(o, o.matrix_world.copy(), list(o.get(_VIEW_SHIFT, (0, 0)))) for o in objects]
+    try:
+        for obj in objects:
+            obj.matrix_world = _layout_matrix(obj)
+            obj[_VIEW_SHIFT] = [0., 0.]
+        bpy.context.view_layer.update()
+        if _multi(settings):
+            return _pack_many(scene, objects, preserve=preserve)
+        arrange = arrange_preserve_orientation if preserve else arrange_objects
+        return arrange(scene, settings, objects)
+    except Exception:
+        for obj, matrix, shift in saved:
+            obj.matrix_world = matrix
+            obj[_VIEW_SHIFT] = shift
+        bpy.context.view_layer.update()
+        raise
+
+
+def _frame_layout(context, collection, fresh=False):
+    scene = context.scene
+    settings = scene.flatfab_settings
+    context.view_layer.update()
+    if collection is None:
+        return
+    flats = generated_objects(collection)
+    if not flats:
+        remove_sheet_preview(collection)
+        return
+    origin = Vector((*flats[0].get(_VIEW_SHIFT, (0., 0.)), 0.))
+    x0,y0,x1,y1 = combined_world_xy_bounds_bu(flats)
+    if settings.use_sheet_size:
+        x0, y0 = min(x0, origin.x), min(y0, origin.y)
+        pitch = mm_to_bu(scene, _pitch(settings))
+        last = max(0, math.floor((x1-origin.x)/pitch)) if _multi(settings) else 0
+        x1 = max(x1, origin.x + last*pitch + mm_to_bu(scene,settings.sheet_width_mm))
+        y1 = max(y1, origin.y + mm_to_bu(scene,settings.sheet_height_mm))
+    else:
+        pad = mm_to_bu(scene, 5)
+        x0,y0,x1,y1 = x0-pad,y0-pad,x1+pad,y1+pad
+    model = _model_bounds(context)
+    if model:
+        left,bottom,right,top = model
+        gap = mm_to_bu(scene, 20)
+        if fresh or (x0 < right+gap*.999 and x1 > left and y0 < top and y1 > bottom):
+            origin.x += right + gap - x0
+            origin.y += (bottom+top-y0-y1)*.5
+            for obj in flats:
+                _show_at(obj, _layout_matrix(obj), origin)
+            context.view_layer.update()
+    create_sheet_preview(scene, settings)
+
+
+
 def create_sheet_preview(scene, settings):
     collection = get_or_create_collection(
         scene, settings.output_collection.strip() or "FLAT_LAYOUT"
     )
     remove_sheet_preview(collection)
 
-    if not settings.use_sheet_size:
+    flats = generated_objects(collection)
+    if not flats and not settings.use_sheet_size:
         return None
-
-    w = mm_to_bu(scene, settings.sheet_width_mm)
-    h = mm_to_bu(scene, settings.sheet_height_mm)
+    origin = Vector((*flats[0].get(_VIEW_SHIFT, (0., 0.)), 0.)) if flats else Vector((0,0,0))
+    if settings.use_sheet_size:
+        w = mm_to_bu(scene, settings.sheet_width_mm)
+        h = mm_to_bu(scene, settings.sheet_height_mm)
+    else:
+        x0,y0,x1,y1 = combined_world_xy_bounds_bu(flats)
+        pad = mm_to_bu(scene, 5)
+        origin = Vector((x0-pad, y0-pad, 0))
+        w,h = x1-x0+2*pad, y1-y0+2*pad
     coords = [(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, h, 0.0), (0.0, h, 0.0)]
     edges = [(0, 1), (1, 2), (2, 3), (3, 0)]
     if _multi(settings):
         step = mm_to_bu(scene, _pitch(settings))
-        indices = sorted({0} | {max(0, int((object_world_xy_bounds_bu(o)[0]+0.0001*step)/step))
+        indices = sorted({0} | {max(0, int((object_world_xy_bounds_bu(o)[0]-origin.x+0.0001*step)/step))
                                  for o in generated_objects(collection)})
         coords = [(x+i*step,y,z) for i in indices for x,y,z in coords]
         edges = [(a+i*4,b+i*4) for i in range(len(indices)) for a,b in edges]
@@ -3339,8 +3439,11 @@ def create_sheet_preview(scene, settings):
     mesh.update()
     obj = bpy.data.objects.new(SHEET_OBJECT_NAME, mesh)
     obj[SHEET_TAG] = True
-    obj["flatfab_sheet_width_mm"] = settings.sheet_width_mm
-    obj["flatfab_sheet_height_mm"] = settings.sheet_height_mm
+    obj.location = origin
+    obj.hide_select = True
+    obj.hide_render = True
+    obj["flatfab_sheet_width_mm"] = bu_to_mm(scene,w)
+    obj["flatfab_sheet_height_mm"] = bu_to_mm(scene,h)
     obj.display_type = "WIRE"
     obj.show_in_front = True
     collection.objects.link(obj)
@@ -3369,9 +3472,9 @@ def world_xy_bounds_mm(scene, objects):
 
 
 def edge_chains_from_mesh(obj, scene):
-    """Return edge chains in world XY, millimeters. Closed chains repeat first point."""
+    """Return edge chains in layout XY, millimeters. Closed chains repeat first point."""
     mesh = obj.data
-    mw = obj.matrix_world
+    mw = _layout_matrix(obj)
     coords = {
         i: (bu_to_mm(scene, (mw @ v.co).x), bu_to_mm(scene, (mw @ v.co).y))
         for i, v in enumerate(mesh.vertices)
@@ -3641,10 +3744,11 @@ def write_layout_uv(source_obj, flat_obj, rows, scene, page):
     modern_uv = getattr(uv_layer, "uv", None)
     legacy_uv = getattr(uv_layer, "data", None)
 
+    layout_matrix = _layout_matrix(flat_obj)
     for loop in mesh.loops:
         co = mesh.vertices[loop.vertex_index].co
         flat_local = project_source_local_to_flat(rows, co)
-        world = flat_obj.matrix_world @ flat_local
+        world = layout_matrix @ flat_local
         u = (bu_to_mm(scene, world.x) + ox) / width
         v = (bu_to_mm(scene, world.y) + oy) / height
 
@@ -4291,7 +4395,7 @@ def _mark_positions(scene,obj):
         return []
     results = []
     for x,y,z,r in json.loads(source.get("ff_marks","[]")):
-        co = obj.matrix_world @ project_source_local_to_flat(rows,Vector((x,y,z)))
+        co = _layout_matrix(obj) @ project_source_local_to_flat(rows,Vector((x,y,z)))
         results.append((bu_to_mm(scene,co.x),bu_to_mm(scene,co.y),r))
     return results
 
@@ -5929,11 +6033,22 @@ class FLATFAB_OT_flatten_selected(Operator):
                 for item in created:
                     previous = by_source[_source(item)]
                     item.matrix_world = previous.matrix_world.copy()
+                    if _VIEW_SHIFT in previous:
+                        item[_VIEW_SHIFT] = list(previous[_VIEW_SHIFT])
             else:
                 context.view_layer.update()
                 if _multi(settings) and old and not settings.clear_before_build:
                     raise RuntimeError("多张排版请启用生成前清空旧结果，或使用原位更新")
                 layout_info = _pack_many(scene,created,initial=True) if _multi(settings) else arrange_objects(scene, settings, created)
+                if old and not settings.clear_before_build:
+                    context.view_layer.update()
+                    origin = Vector((*old[0].get(_VIEW_SHIFT,(0.,0.)),0.))
+                    right = combined_world_xy_bounds_bu(old)[2]
+                    dx = right - origin.x + mm_to_bu(scene, max(1.,settings.gap_mm))
+                    for item in created:
+                        matrix = item.matrix_world.copy()
+                        matrix[0][3] += dx
+                        _show_at(item, matrix, origin)
             context.view_layer.update()
             if self.checked_sync or local:
                 combined=created+[o for o in old if o not in by_source.values()]
@@ -5970,10 +6085,7 @@ class FLATFAB_OT_flatten_selected(Operator):
                     _remove_flat(previous)
                 for item in created:
                     item.name = settings.prefix + _source_name(item)
-            if _multi(settings):
-                create_sheet_preview(scene, settings)
-            else:
-                remove_sheet_preview(output_collection)
+            _frame_layout(context, output_collection, fresh=not local and (not old or settings.clear_before_build))
 
             bpy.ops.object.select_all(action="DESELECT")
             for obj in created:
@@ -6023,14 +6135,11 @@ class FLATFAB_OT_repack(Operator):
 
         try:
             context.view_layer.update()
-            info = _pack_many(scene, objects, preserve=False) if _multi(settings) else arrange_objects(scene, settings, objects)
+            info = _repack_layout(scene, objects, preserve=False)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        if settings.use_sheet_size:
-            create_sheet_preview(scene, settings)
-        else:
-            remove_sheet_preview(collection)
+        _frame_layout(context, collection, fresh=True)
 
         scene.flatfab_last_result = f"已重新排版 {len(objects)} 个板件"
         if info["rotated_count"]:
@@ -6065,14 +6174,11 @@ class FLATFAB_OT_repack_preserve(Operator):
 
         try:
             context.view_layer.update()
-            info = _pack_many(scene, objects, preserve=True) if _multi(settings) else arrange_preserve_orientation(scene, settings, objects)
+            info = _repack_layout(scene, objects, preserve=True)
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        if settings.use_sheet_size:
-            create_sheet_preview(scene, settings)
-        else:
-            remove_sheet_preview(collection)
+        _frame_layout(context, collection, fresh=True)
 
         scene.flatfab_last_result = f"保留方向 {len(objects)} 个板件"
         if info["group_count"]:
@@ -6116,6 +6222,7 @@ class FLATFAB_OT_mirror_selected(Operator):
             self.report({"WARNING"},"材料限制该操作，请检查纹理方向或镜像设置")
             return {"CANCELLED"}
         mirror_objects_world(objects, self.axis)
+        _frame_layout(context, bpy.data.collections.get(context.scene.flatfab_settings.output_collection))
         context.scene.flatfab_last_result = f"已沿局部 {self.axis} 镜像 {len(objects)} 个零件。"
         self.report({"INFO"}, context.scene.flatfab_last_result)
         return {"FINISHED"}
@@ -6150,6 +6257,7 @@ class FLATFAB_OT_rotate_selected_90(Operator):
             self.report({"WARNING"},"材料限制该操作，请检查纹理方向或镜像设置")
             return {"CANCELLED"}
         rotate_objects_world(objects, angle)
+        _frame_layout(context, bpy.data.collections.get(context.scene.flatfab_settings.output_collection))
         context.scene.flatfab_last_result = f"已旋转 {len(objects)} 个零件。"
         self.report({"INFO"}, context.scene.flatfab_last_result)
         return {"FINISHED"}
@@ -6214,11 +6322,15 @@ class FLATFAB_OT_update_sheet(Operator):
     def execute(self, context):
         scene = context.scene
         settings = scene.flatfab_settings
-        if not settings.use_sheet_size:
-            self.report({"ERROR"}, "请先启用‘按板材尺寸排版’")
+        collection = get_or_create_collection(scene,settings.output_collection.strip() or "FLAT_LAYOUT")
+        if generated_objects(collection):
+            _frame_layout(context, collection)
+        elif settings.use_sheet_size:
+            create_sheet_preview(scene, settings)
+        else:
+            self.report({"WARNING"}, "请先展平板件")
             return {"CANCELLED"}
-        create_sheet_preview(scene, settings)
-        self.report({"INFO"}, f"板材预览：{settings.sheet_width_mm:g} × {settings.sheet_height_mm:g} mm")
+        self.report({"INFO"}, "已更新排版预览框")
         return {"FINISHED"}
 
 
@@ -7406,9 +7518,10 @@ class FLATFAB_PT_main(Panel):
             row.operator("flatfab.repack_preserve", text="保留方向", icon="CON_LOCLIKE")
             _primary(row, "flatfab.repack", "自动重排", "pack")
 
-            if settings.use_sheet_size:
+            if flats or settings.use_sheet_size:
                 row=box.row(align=True)
                 row.operator("flatfab.update_sheet",text="更新边框")
+            if settings.use_sheet_size:
                 row.operator("flatfab.utilization",text="统计利用率")
                 if settings.usage_report:
                     box.prop(settings,"show_usage",toggle=True)
