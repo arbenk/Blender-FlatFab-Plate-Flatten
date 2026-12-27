@@ -20,9 +20,13 @@ def section(layout,key,title,icon,opened=False,note=""):
  return body
 m._section=section
 actions=[]
+icons_by_action={}
 orig_primary=m._primary
 def primary(layout,operator,text,glyph):
  actions.append(operator)
+ icon=m._action_icons[glyph]
+ assert icon.icon_id==icons_by_action.setdefault((operator,text),icon.icon_id)
+
  return orig_primary(layout,operator,text,glyph)
 m._primary=primary
 orig=m.FLATFAB_PT_main.draw
@@ -146,19 +150,35 @@ def steps():
  p.joint_extension_mm=7
  order.clear()
  p.bevel_mm=0
+ icons_by_action.clear()
  prefs.interface_mode="SINGLE"
  yield
  assert order.index("base")<order.index("corners")<order.index("holes")<order.index("checks")<order.index("stock")<order.index("gauge")
  assert sections==expected,(sections,expected)
  sections.clear()
+ single_icons=icons_by_action.copy()
+ assert ("flatfab.sync_project","同步工程") in single_icons
  prefs.interface_mode="TABS"
  yield
+ for page in ("PARTS","LAYOUT","OUTPUT","JOINTS"):
+  p.workflow=page
+  sections.clear()
+  icons_by_action.clear()
+  area.tag_redraw()
+  yield
+  assert icons_by_action and all(single_icons[key]==value for key,value in icons_by_action.items())
+ print("ICON PARITY PASS",flush=True)
  assert "joint" in sections and not sections.intersection({"sheet","base","format"})
  assert p.workflow=="JOINTS" and p.joint_extension_mm==7
  bpy.context.preferences.addons.remove(addon)
  print("SINGLE TO TABS PASS",flush=True)
- assert all(m._action_icons[k].icon_id for k in m._ACTION_GLYPHS)
+ for key in m._ACTION_GLYPHS:
+  icon=m._action_icons[key]
+  pixels=icon.image_pixels_float[:]
+  assert icon.icon_id and any(pixels[3::4])
+  assert all(g>r and g>b for r,g,b,a in zip(*(pixels[i::4] for i in range(4))) if a)
  m.unregister()
+ icons_by_action.clear()  # Blender assigns new icon IDs on registration.
  assert m._action_icons is None
  m.register()
  assert all(m._action_icons[k].icon_id for k in m._ACTION_GLYPHS)
