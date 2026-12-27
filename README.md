@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v3.0.2**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v3.0.3**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 ## v3.0.2 更新
 
@@ -13,6 +13,8 @@
 - **中文悬停提示**　鼠标停在公差试片、T 型螺母槽、孔组或连接参数上，即可查看用途、单位或填写示例。
 
 [安装](#安装) · [材料库与混合板厚](#材料库与混合板厚) · [两种侧栏布局](#两种侧栏布局) · [试切与尺寸校准](#试切与尺寸校准)
+
+**只做平面圆角**　将「厚度倒角」设为 0 mm，点击「移除倒角」，再按需设置平面半径并更新轮廓圆角。材料库与公差试片位于板件页底部，单页布局中位于输出工具之后。
 
 ## 两种侧栏布局
 

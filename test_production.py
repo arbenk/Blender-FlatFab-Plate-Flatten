@@ -739,3 +739,42 @@ for key in p.bl_rna.properties.keys():
  if key.startswith(('gauge_','nut_','hole_','pin_','rail_','lock_')) and key!='lock_group_name':
   assert p.bl_rna.properties[key].description,key
 print("MIXED STOCK AND TOOLTIPS PASS")
+s=bpy.data.scenes.new("ZeroBevel")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection="ZeroLayout"
+p.export_page_mode="CONTENT"
+a=plate("Rounded",(60,40,3),(0,0,0))
+p.bevel_mm=0
+assert p.bevel_mm==0 and f.bevel()=={'FINISHED'} and not a.modifiers
+assert f.outline()=={'FINISHED'}
+uid=a[m.OUTLINE_ID]
+assert f.flatten_selected()=={'FINISHED'}
+flat=m.generated_objects(bpy.data.collections[p.output_collection])[0]
+before=m.edge_chains_from_mesh(flat,s)
+bpy.ops.object.select_all(action='DESELECT')
+a.select_set(True)
+bpy.context.view_layer.objects.active=a
+p.bevel_mm=.5
+assert f.bevel()=={'FINISHED'} and m.BEVEL_NAME in a.modifiers
+p.bevel_mm=0
+assert f.bevel()=={'FINISHED'} and m.BEVEL_NAME not in a.modifiers
+assert a[m.OUTLINE_ID]==uid and f.preflight()=={'FINISHED'}
+assert f.flatten_selected(refresh=True)=={'FINISHED'}
+assert m.edge_chains_from_mesh(flat,s)==before
+p.stock_name="Flat only"
+assert f.stock(action='SAVE')=={'FINISHED'}
+p.bevel_mm=1
+assert f.stock(action='LOAD')=={'FINISHED'} and p.bevel_mm==0
+bpy.ops.object.select_all(action='DESELECT')
+a.select_set(True)
+bpy.context.view_layer.objects.active=a
+manual=a.modifiers.new("Manual","BEVEL")
+p.bevel_mm=1
+assert f.bevel()=={'FINISHED'}
+a.scale.x=2
+p.bevel_mm=0
+assert f.bevel()=={'FINISHED'} and a.modifiers.get("Manual")==manual
+assert m.BEVEL_NAME not in a.modifiers
+print("ZERO BEVEL PASS")

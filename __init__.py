@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 2)
+ADDON_VERSION = (3, 0, 3)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -4422,11 +4422,25 @@ class FLATFAB_OT_outline(Operator):
 
 class FLATFAB_OT_bevel(Operator):
     bl_idname = "flatfab.bevel"
-    bl_label = "添加 / 更新选中板件倒角"
+    bl_label = "更新厚度倒角"
+    bl_description = "对选中原板应用厚度倒角。0 mm 仅移除 FlatFab 厚度倒角，不影响轮廓圆角"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
         scene = context.scene
+        if scene.flatfab_settings.bevel_mm == 0:
+            plates = _selected_plates(context)
+            if not plates:
+                self.report({"WARNING"}, "请先选中原板")
+                return {"CANCELLED"}
+            removed = 0
+            for obj in plates:
+                mod = obj.modifiers.get(BEVEL_NAME)
+                if mod and mod.type == "BEVEL":
+                    obj.modifiers.remove(mod)
+                    removed += 1
+            self.report({"INFO"}, f"已移除 {removed} 件厚度倒角，保留轮廓圆角" if removed else "选中原板已无 FlatFab 厚度倒角")
+            return {"FINISHED"}
         width = mm_to_bu(scene, scene.flatfab_settings.bevel_mm)
         count = 0
         for obj in context.selected_objects:
@@ -5466,7 +5480,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     lock_head: FloatProperty(description='直销挡头比销身多出的高度（mm），用于单侧限位', name="头部加高",default=3,min=0.1)
     joint_extension_mm: FloatProperty(name="插齿额外伸出 (mm)", default=0.0, description="负值内缩，正值伸出")
     outline_radius_mm: FloatProperty(description='板面外角半径（mm），会进入实际切割轮廓', name="轮廓半径 (mm)", min=0.1, default=2, soft_max=10, precision=2)
-    bevel_mm: FloatProperty(description='板厚方向的三维倒角，范围 1 至 3 mm。不会改变二维切割刀线', name="板件倒角 (mm)", default=1.0, min=1.0, max=3.0)
+    bevel_mm: FloatProperty(description='厚度倒角 0 至 3 mm。设为 0 后点击移除倒角，保留平面轮廓圆角和切割刀线', name="板件倒角 (mm)", default=1.0, min=0.0, max=3.0)
     joint_tolerance_mm: FloatProperty(
         name="单侧公差 (mm)", min=0.0, soft_max=5.0, precision=3,
         get=lambda self: self.get("joint_tolerance_mm", self.solidify_thickness_mm * 0.5),
@@ -6764,6 +6778,8 @@ class FLATFAB_PT_main(Panel):
             self.draw_layout(context,settings,flats)
         if single or settings.workflow=="OUTPUT":
             self.draw_output(context,settings,flats)
+        if single or settings.workflow=="PARTS":
+            self.draw_material_tools(settings)
         if scene.flatfab_last_result:
             info=_section(layout,"results","最近操作","INFO")
             if info is not None:
@@ -6774,73 +6790,6 @@ class FLATFAB_PT_main(Panel):
 
     def draw_parts(self,context,settings):
         layout=self.layout
-        box=_section(layout,"stock","材料库","PRESET",note=f"{len(settings.stock_presets)} 组")
-        if box is not None:
-            box.operator("flatfab.stock_defaults",text="添加常用材料 · 12 组",icon="PRESET")
-            if settings.stock_presets:
-                box.prop_search(settings,"stock_pick",settings,"stock_presets",text="选用")
-            row=box.row(align=True)
-            row.prop(settings,"stock_name",text="名称")
-            exists=settings.stock_presets.get(settings.stock_name.strip()) is not None
-            row.operator("flatfab.stock",text="更新" if exists else "保存").action="SAVE"
-            if exists:
-                row.operator("flatfab.stock",text="",icon="FILE_REFRESH").action="LOAD"
-                row.operator("flatfab.stock",text="",icon="TRASH").action="REMOVE"
-            box.prop(settings,"stock_color")
-            _duo(box,settings,"nominal_mm","solidify_thickness_mm","标称","实测")
-            _duo(box,settings,"kerf_mm","joint_fit_mm","切缝","单侧余量")
-            _duo(box,settings,"joint_tolerance_width_only","stock_kerf","仅宽度","按板补偿")
-            _duo(box,settings,"stock_rotate","stock_mirror")
-            row=box.row(align=True)
-            row.operator("flatfab.set_stock",text="标记选中" if settings.stock_name.strip() else "清除标记")
-            row.operator("flatfab.match_stock",text="按板厚匹配")
-            if settings.stock_presets:
-                row=box.row(align=True)
-                row.prop(settings,"use_sheet_size",text="板材尺寸")
-                if settings.use_sheet_size:
-                    row.prop(settings,"multi_sheet",text="分张排版")
-                if not _multi(settings):
-                    box.label(text="混合板厚请启用分张排版",icon="INFO")
-                else:
-                    box.label(text="按材料、颜色、板厚分张",icon="INFO")
-            row=box.row(align=True)
-            row.operator("flatfab.stock_import",text="导入库",icon="IMPORT")
-            row.operator("flatfab.stock_export",text=f"导出 {len(settings.stock_presets)} 组",icon="EXPORT")
-            box.prop(settings,"show_rates",text="加工单价",emboss=False,icon="TRIA_DOWN" if settings.show_rates else "TRIA_RIGHT")
-            if settings.show_rates:
-                _duo(box,settings,"stock_price","cut_price")
-                box.prop(settings,"engrave_price")
-        block=_section(layout,"gauge","公差试片","DRIVER_DISTANCE")
-        if block is not None:
-            row = block.row(align=True)
-            row.prop(settings,"gauge_step_mm")
-            row.prop(settings,"gauge_range")
-            row=block.row(align=True)
-            if settings.gauge_range:
-                row.prop(settings,"gauge_start")
-                row.prop(settings,"gauge_end")
-            else:
-                row.prop(settings,"gauge_pairs",text="每侧")
-            row=block.row(align=True)
-            row.prop(settings,"gauge_radius")
-            row.prop(settings,"gauge_tab")
-            row=block.row(align=True)
-            row.prop(settings,"gauge_choice")
-            row.operator("flatfab.calibrate")
-            widths = _gauge_widths(settings)
-            if widths[0]<=0:
-                block.label(text="请检查范围与步长，最多 128 槽",icon="ERROR")
-            else:
-                block.label(text=f"斜角端起  {widths[0]:g} – {widths[-1]:g} mm · {len(widths)} 槽")
-            row = block.row(align=True)
-            row.prop(settings,"gauge_depth_mm")
-            row.operator("flatfab.gauge", text="生成试片", icon="ADD")
-            row = block.row(align=True)
-            row.prop(settings,"gauge_labels")
-            row.operator("flatfab.gauge_svg", text="试片 SVG", icon="EXPORT")
-            if settings.use_kerf:
-                block.label(text=f"导出补偿全宽 {settings.kerf_mm:g} mm", icon="INFO")
-
         box=_section(layout,"base","单位与实体化","MOD_SOLIDIFY",True,note="参数 mm")
         if box is not None:
             row=box.row(align=True)
@@ -6889,13 +6838,83 @@ class FLATFAB_PT_main(Panel):
         if box is not None:
             row=box.row(align=True)
             row.prop(settings,"bevel_mm",text="厚度倒角")
-            row.operator("flatfab.bevel",text="更新倒角")
+            row.operator("flatfab.bevel",text="移除倒角" if settings.bevel_mm == 0 else "更新倒角")
             box.separator(factor=.5)
             _duo(box,settings,"outline_radius_mm","outline_scope","平面半径","")
             _duo(box,settings,"outline_contacts","outline_margin","避让接触边","保护")
             row=box.row(align=True)
             row.operator("flatfab.outline",text="更新轮廓圆角").remove=False
             row.operator("flatfab.outline",text="",icon="X").remove=True
+
+    def draw_material_tools(self,settings):
+        layout=self.layout
+        box=_section(layout,"stock","材料库","PRESET",note=f"{len(settings.stock_presets)} 组")
+        if box is not None:
+            if settings.stock_presets:
+                box.prop_search(settings,"stock_pick",settings,"stock_presets",text="选用")
+            row=box.row(align=True)
+            row.prop(settings,"stock_name",text="名称")
+            exists=settings.stock_presets.get(settings.stock_name.strip()) is not None
+            row.operator("flatfab.stock",text="更新" if exists else "保存").action="SAVE"
+            if exists:
+                row.operator("flatfab.stock",text="",icon="FILE_REFRESH").action="LOAD"
+                row.operator("flatfab.stock",text="",icon="TRASH").action="REMOVE"
+            box.prop(settings,"stock_color")
+            _duo(box,settings,"nominal_mm","solidify_thickness_mm","标称","实测")
+            _duo(box,settings,"kerf_mm","joint_fit_mm","切缝","单侧余量")
+            _duo(box,settings,"joint_tolerance_width_only","stock_kerf","仅宽度","按板补偿")
+            _duo(box,settings,"stock_rotate","stock_mirror")
+            row=box.row(align=True)
+            row.operator("flatfab.set_stock",text="标记选中" if settings.stock_name.strip() else "清除标记")
+            row.operator("flatfab.match_stock",text="按板厚匹配")
+            if settings.stock_presets:
+                row=box.row(align=True)
+                row.prop(settings,"use_sheet_size",text="板材尺寸")
+                if settings.use_sheet_size:
+                    row.prop(settings,"multi_sheet",text="分张排版")
+                if not _multi(settings):
+                    box.label(text="混合板厚请启用分张排版",icon="INFO")
+                else:
+                    box.label(text="按材料、颜色、板厚分张",icon="INFO")
+            box.operator("flatfab.stock_defaults",text="添加常用材料 · 12 组",icon="PRESET")
+            row=box.row(align=True)
+            row.operator("flatfab.stock_import",text="导入库",icon="IMPORT")
+            row.operator("flatfab.stock_export",text=f"导出 {len(settings.stock_presets)} 组",icon="EXPORT")
+            box.prop(settings,"show_rates",text="加工单价",emboss=False,icon="TRIA_DOWN" if settings.show_rates else "TRIA_RIGHT")
+            if settings.show_rates:
+                _duo(box,settings,"stock_price","cut_price")
+                box.prop(settings,"engrave_price")
+        block=_section(layout,"gauge","公差试片","DRIVER_DISTANCE")
+        if block is not None:
+            row = block.row(align=True)
+            row.prop(settings,"gauge_step_mm")
+            row.prop(settings,"gauge_range")
+            row=block.row(align=True)
+            if settings.gauge_range:
+                row.prop(settings,"gauge_start")
+                row.prop(settings,"gauge_end")
+            else:
+                row.prop(settings,"gauge_pairs",text="每侧")
+            row=block.row(align=True)
+            row.prop(settings,"gauge_radius")
+            row.prop(settings,"gauge_tab")
+            row=block.row(align=True)
+            row.prop(settings,"gauge_choice")
+            row.operator("flatfab.calibrate")
+            widths = _gauge_widths(settings)
+            if widths[0]<=0:
+                block.label(text="请检查范围与步长，最多 128 槽",icon="ERROR")
+            else:
+                block.label(text=f"斜角端起  {widths[0]:g} – {widths[-1]:g} mm · {len(widths)} 槽")
+            row = block.row(align=True)
+            row.prop(settings,"gauge_depth_mm")
+            row.operator("flatfab.gauge", text="生成试片", icon="ADD")
+            row = block.row(align=True)
+            row.prop(settings,"gauge_labels")
+            row.operator("flatfab.gauge_svg", text="试片 SVG", icon="EXPORT")
+            if settings.use_kerf:
+                block.label(text=f"导出补偿全宽 {settings.kerf_mm:g} mm", icon="INFO")
+
 
     def draw_joints(self,context,settings,selected):
         layout=self.layout

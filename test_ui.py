@@ -9,10 +9,13 @@ exec(compile(zipfile.ZipFile('dist/flatfab_plate_flatten.zip').read('__init__.py
 pages=set()
 seen=set()
 sections=set()
+order=[]
 orig_section=m._section
 def section(layout,key,title,icon,opened=False,note=""):
  body=orig_section(layout,key,title,icon,True,note)
- if body is not None: sections.add(key)
+ if body is not None:
+  sections.add(key)
+  order.append(key)
  return body
 m._section=section
 orig=m.FLATFAB_PT_main.draw
@@ -125,8 +128,11 @@ def steps():
  sections.clear()
  p.workflow="JOINTS"
  p.joint_extension_mm=7
+ order.clear()
+ p.bevel_mm=0
  prefs.interface_mode="SINGLE"
  yield
+ assert order.index("base")<order.index("holes")<order.index("corners")<order.index("checks")<order.index("stock")<order.index("gauge")
  assert sections==expected,(sections,expected)
  sections.clear()
  prefs.interface_mode="TABS"
