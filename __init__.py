@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 7)
+ADDON_VERSION = (3, 0, 8)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -6838,7 +6838,7 @@ class FLATFAB_OT_export_layout(Operator, ExportHelper):
 _action_icons = None
 
 
-# Small glyphs on the same green disc. Coordinates run from the top left.
+# Green strokes on a transparent background. Coordinates run from the top left.
 _ACTION_GLYPHS = {
     "new": ((8,3,8,13), (3,8,13,8)),
     "sync": ((3,6,12,6,10,3), (13,10,4,10,6,13)),
@@ -6871,18 +6871,15 @@ def _init_action_icon():
                 segments.append((x,y,dx,dy,dx*dx+dy*dy))
         for j in range(size):
             for i in range(size):
-                u,v = (i+.5)/3, 16-(j+.5)/3
-                radius = math.hypot(u-8,v-8)
-                if radius > 7.8:
-                    pixels.extend((0,0,0,0))
-                    continue
-                dark = radius > 7.15
+                u = 8 + (i + .5 - size/2) / 3.6
+                v = 8 - (j + .5 - size/2) / 3.6
+                stroke = False
                 for x,y,dx,dy,length in segments:
                     t = max(0,min(1,((u-x)*dx+(v-y)*dy)/length))
-                    if (u-x-t*dx)**2+(v-y-t*dy)**2 < .85:
-                        dark = True
+                    if (u-x-t*dx)**2+(v-y-t*dy)**2 < .60:
+                        stroke = True
                         break
-                pixels.extend((.025,.18,.13,1) if dark else (.29,1,.55,1))
+                pixels.extend((.29,1,.55,1) if stroke else (0,0,0,0))
         icon = _action_icons.new(key)
         icon.image_size = (size,size)
         icon.image_pixels_float = pixels
