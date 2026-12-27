@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 5)
+ADDON_VERSION = (3, 0, 6)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -6835,6 +6835,43 @@ class FLATFAB_OT_export_layout(Operator, ExportHelper):
 # -----------------------------------------------------------------------------
 
 
+_action_icons = None
+
+
+def _init_action_icon():
+    from bpy.utils import previews
+    global _action_icons
+    _action_icons = previews.new()
+    icon = _action_icons.new("run")
+    # A green disc with a dark play symbol stays readable on light and dark themes.
+    size = 64
+    pixels = []
+    for y in range(size):
+        for x in range(size):
+            u, v = x + .5 - size/2, y + .5 - size/2
+            radius = math.hypot(u, v)
+            if radius > 29:
+                pixels.extend((0, 0, 0, 0))
+            elif radius > 26 or (u >= -8 and u + 1.65 * abs(v) <= 14):
+                pixels.extend((.025, .18, .13, 1))
+            else:
+                pixels.extend((.29, 1, .55, 1))
+    icon.image_size = (size, size)
+    icon.image_pixels_float = pixels
+
+
+
+def _primary(layout, operator, text):
+    # Keep normal buttons neutral. Only persistent choices use the selected color.
+    row = layout.row(align=True)
+    if _action_icons:
+        row.label(text="", icon_value=_action_icons["run"].icon_id)
+    else:
+        row.label(text="", icon="PLAY")
+    return row.operator(operator, text=text)
+
+
+
 def _section(layout, key, title, icon, opened=False, note=""):
     header, body=layout.panel("flatfab_v3_"+key,default_closed=not opened)
     header.label(text=title,icon=icon)
@@ -6939,7 +6976,7 @@ class FLATFAB_PT_main(Panel):
         flats=generated_objects(collection) if collection else []
         addon = context.preferences.addons.get(ADDON_ID)
         single = getattr(addon.preferences, "interface_mode", "TABS") == "SINGLE" if addon else False
-        layout.operator("flatfab.initialize",text="初始化场景 · 10 cm 方板",icon="ADD")
+        _primary(layout, "flatfab.initialize", "初始化场景 · 10 cm 方板")
         if not single:
             tabs=layout.row(align=True)
             tabs.scale_y=1.18
@@ -6949,7 +6986,7 @@ class FLATFAB_PT_main(Panel):
         selection=f"选中 {count} 件" if count and not selected else f"原板 {len(selected)}"
         row.label(text=f"{selection}  ·  连接 {len(scene.flatfab_joints)}  ·  展平 {len(flats)}",icon="MESH_CUBE")
         row=layout.row(align=True)
-        row.operator("flatfab.sync_project",text="同步工程",icon="FILE_REFRESH")
+        _primary(row, "flatfab.sync_project", "同步工程")
         row.prop(settings,"sync_uv",text="含 UV")
         if context.mode!="OBJECT":
             layout.label(text="编辑板件请切回物体模式",icon="INFO")
@@ -6983,17 +7020,20 @@ class FLATFAB_PT_main(Panel):
             row=box.row(align=True)
             row.prop(settings,"solidify_thickness_mm",text="板厚")
             row.prop(settings,"solidify_offset",text="偏移")
-            box.operator("flatfab.apply_solidify",text="应用实体化",icon="MOD_SOLIDIFY")
+            _primary(box, "flatfab.apply_solidify", "应用实体化")
         box=_section(layout,"corners","倒角与轮廓圆角","MOD_BEVEL",True)
         if box is not None:
             row=box.row(align=True)
             row.prop(settings,"bevel_mm",text="厚度倒角")
-            row.operator("flatfab.bevel",text="移除倒角" if settings.bevel_mm == 0 else "更新倒角")
+            if settings.bevel_mm == 0:
+                row.operator("flatfab.bevel", text="移除倒角")
+            else:
+                _primary(row, "flatfab.bevel", "更新倒角")
             box.separator(factor=.5)
             _duo(box,settings,"outline_radius_mm","outline_scope","平面半径","")
             _duo(box,settings,"outline_contacts","outline_margin","避让接触边","保护")
             row=box.row(align=True)
-            row.operator("flatfab.outline",text="更新轮廓圆角").remove=False
+            _primary(row, "flatfab.outline", "更新轮廓圆角").remove=False
             row.operator("flatfab.outline",text="",icon="X").remove=True
 
         box=_section(layout,"holes","孔组与螺母槽","MESH_CIRCLE")
@@ -7029,7 +7069,7 @@ class FLATFAB_PT_main(Panel):
                     row.prop(settings,x)
                     row.prop(settings,y)
                 box.prop(settings,"hole_angle")
-            box.operator("flatfab.holes",text="生成 / 更新孔组").action="APPLY"
+            _primary(box, "flatfab.holes", "生成 / 更新孔组").action="APPLY"
 
 
     def draw_material_tools(self,settings):
@@ -7094,7 +7134,7 @@ class FLATFAB_PT_main(Panel):
                 block.label(text=f"斜角端起  {widths[0]:g} – {widths[-1]:g} mm · {len(widths)} 槽")
             row = block.row(align=True)
             row.prop(settings,"gauge_depth_mm")
-            row.operator("flatfab.gauge", text="生成试片", icon="ADD")
+            _primary(row, "flatfab.gauge", "生成试片")
             row = block.row(align=True)
             row.prop(settings,"gauge_labels")
             row.operator("flatfab.gauge_svg", text="试片 SVG", icon="EXPORT")
@@ -7229,12 +7269,11 @@ class FLATFAB_PT_main(Panel):
             row = box.row(align=True)
             action = row.row(align=True)
             action.enabled = len(selected) == 2
-            action.operator("flatfab.create_joint", text="更新连接" if current else "生成连接",
-                            icon="FILE_REFRESH" if current else "MOD_BOOLEAN")
+            _primary(action, "flatfab.create_joint", "更新连接" if current else "生成连接")
             if settings.joint_type == "EDGE_INSERT":
                 batch = row.row(align=True)
                 batch.enabled = len(selected) >= 2
-                batch.operator("flatfab.create_edge_insert_batch", text="批量边插", icon="AUTOMERGE_ON")
+                _primary(batch, "flatfab.create_edge_insert_batch", "批量边插")
             box.separator(factor=0.5)
             box.prop(settings, "ui_detection", icon="TRIA_DOWN" if settings.ui_detection else "TRIA_RIGHT",
                      emboss=False)
@@ -7317,13 +7356,13 @@ class FLATFAB_PT_main(Panel):
                 _duo(box,settings,"angle_tolerance","plane_tolerance_mm","角差 °","面差")
                 box.prop(settings,"long_side_horizontal",text="长边水平")
             action=box.row(align=True)
-            action.operator("flatfab.flatten_selected", text="展平", icon="MODIFIER").refresh = False
-            action.operator("flatfab.flatten_selected", text="原位更新", icon="FILE_REFRESH").refresh = True
+            _primary(action, "flatfab.flatten_selected", "展平").refresh = False
+            _primary(action, "flatfab.flatten_selected", "原位更新").refresh = True
 
             if flats:
                 row=box.row(align=True)
-                row.operator("flatfab.flatten_selected",text="更新变化件").changed_only=True
-                row.operator("flatfab.flatten_selected",text="更新全部").sync_all=True
+                _primary(row, "flatfab.flatten_selected", "更新变化件").changed_only=True
+                _primary(row, "flatfab.flatten_selected", "更新全部").sync_all=True
 
         box=_section(layout,"pack","方向与重排","ORIENTATION_GLOBAL",True)
         if box is not None:
@@ -7344,7 +7383,7 @@ class FLATFAB_PT_main(Panel):
                 row.operator("flatfab.clear_lock_group",text="解除")
             row=box.row(align=True)
             row.operator("flatfab.repack_preserve", text="保留方向", icon="CON_LOCLIKE")
-            row.operator("flatfab.repack", text="自动重排", icon="FILE_REFRESH")
+            _primary(row, "flatfab.repack", "自动重排")
 
             if settings.use_sheet_size:
                 row=box.row(align=True)
@@ -7393,9 +7432,9 @@ class FLATFAB_PT_main(Panel):
             row.prop(settings,"bill_group",text="合并同件")
             row=box.row(align=True)
             row.scale_y=1.12
-            row.operator("flatfab.export_layout",text=("总览 " if _multi(settings) else "导出 ")+settings.export_format,icon="EXPORT")
+            _primary(row, "flatfab.export_layout", ("总览 " if _multi(settings) else "导出 ")+settings.export_format)
             if settings.use_sheet_size:
-                row.operator("flatfab.batch_export",text="分张 ZIP",icon="PACKAGE")
+                _primary(row, "flatfab.batch_export", "分张 ZIP")
         box=_section(layout,"labels","编号与雕刻","SORTALPHA")
         if box is not None:
             row = box.row(align=True)
@@ -7521,11 +7560,17 @@ def register():
     if hasattr(bpy.data, "scenes"):
         _bind_legacy(None)
     if not bpy.app.background:
+        _init_action_icon()
         bpy.app.handlers.load_post.append(_reset_selection)
         bpy.app.timers.register(_watch_selection, first_interval=0.1, persistent=True)
 
 
 def unregister():
+    global _action_icons
+    if _action_icons is not None:
+        from bpy.utils import previews
+        previews.remove(_action_icons)
+        _action_icons = None
     if bpy.app.timers.is_registered(_watch_selection):
         bpy.app.timers.unregister(_watch_selection)
     if _reset_selection in bpy.app.handlers.load_post:

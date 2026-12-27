@@ -4,11 +4,15 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v3.0.5**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v3.0.6**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 [查看四种新增连接图解](#四种新增连接图解)
 
 ### 快速开始
+
+绿色圆形箭头标出主要操作。点击箭头右侧的按钮即可执行。蓝色仍表示当前选中的页面或模式。
+
+![绿色箭头位于生成连接和批量边插按钮外侧](docs/images/actions.png)
 
 - 在物体模式点击顶部的 **初始化场景**，切换到厘米显示，添加 10 × 10 cm、厚 3 mm 的板件。已有模型和场景比例会保留，重复点击会新增板件。
 - 分页和单页布局都默认展开建板、倒角、连接、展平、排版和导出。孔组、材料库、公差试片和连接记录等按需展开。

@@ -142,6 +142,11 @@ def steps():
  assert p.workflow=="JOINTS" and p.joint_extension_mm==7
  bpy.context.preferences.addons.remove(addon)
  print("SINGLE TO TABS PASS",flush=True)
+ assert m._action_icons["run"].icon_id
+ m.unregister()
+ assert m._action_icons is None
+ m.register()
+ assert m._action_icons["run"].icon_id
  print('AUTO UI PASS',seen,flush=True)
 iterator=steps()
 def tick():
