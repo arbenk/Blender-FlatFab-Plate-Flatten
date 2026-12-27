@@ -19,9 +19,23 @@ def section(layout,key,title,icon,opened=False,note=""):
   order.append(key)
  return body
 m._section=section
+actions=[]
+orig_primary=m._primary
+def primary(layout,operator,text,glyph):
+ actions.append(operator)
+ return orig_primary(layout,operator,text,glyph)
+m._primary=primary
 orig=m.FLATFAB_PT_main.draw
 def draw(self,context):
+ actions.clear()
  orig(self,context)
+ addon=context.preferences.addons.get(m.ADDON_ID)
+ single=bool(addon and addon.preferences.interface_mode=="SINGLE")
+ page=context.scene.flatfab_settings.workflow
+ assert actions.count("flatfab.initialize")==int(single or page=="PARTS")
+ assert actions.count("flatfab.sync_project")==int(single or page=="JOINTS")
+ if "flatfab.initialize" in actions:
+  assert actions[-1]=="flatfab.initialize"
  pages.add(context.scene.flatfab_settings.workflow)
  if context.scene.flatfab_settings.workflow=='JOINTS': seen.add(context.scene.flatfab_settings.joint_type)
 m.FLATFAB_PT_main.draw=draw
@@ -142,11 +156,11 @@ def steps():
  assert p.workflow=="JOINTS" and p.joint_extension_mm==7
  bpy.context.preferences.addons.remove(addon)
  print("SINGLE TO TABS PASS",flush=True)
- assert m._action_icons["run"].icon_id
+ assert all(m._action_icons[k].icon_id for k in m._ACTION_GLYPHS)
  m.unregister()
  assert m._action_icons is None
  m.register()
- assert m._action_icons["run"].icon_id
+ assert all(m._action_icons[k].icon_id for k in m._ACTION_GLYPHS)
  print('AUTO UI PASS',seen,flush=True)
 iterator=steps()
 def tick():
