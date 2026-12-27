@@ -192,9 +192,18 @@ def trial(kind):
 s,p,a,b=trial('KEY')
 r=s.flatfab_joints[0]
 ins=r.insert
+def check_key():
+ bpy.context.view_layer.update()
+ for board in (a,b):
+  expected=60*60*3-(p.pin_depth+p.pin_gap)*(1.3*p.pin_width+2*p.pin_gap)*3
+  assert abs(volume(board)-expected)<.05,(volume(board),expected)
+ assert abs(ins.matrix_world.translation.z)<.001
+ assert not m._interferences(bpy.context,[a,b,ins])
+check_key()
 before=volume(ins)
 p.pin_width=10
 assert f.create_joint()=={'FINISHED'}
+check_key()
 assert len(s.flatfab_joints)==1 and r.insert==ins
 assert abs(volume(ins)-before)>.01
 m._require_current_joint(s,r)

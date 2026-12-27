@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 4)
+ADDON_VERSION = (3, 0, 5)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -1256,7 +1256,8 @@ def _joint_epsilon(scene):
 
 def _key_joint(scene,settings,r,q,a,b,fa,fb):
     c = _coplanar_edge_contact(fa,fb,scene,settings)
-    mid = (c["start"]+c["end"])/2
+    # The shared outline lies on a face, while the key spans the board thickness.
+    mid = _project_point_to_plane((c["start"]+c["end"])/2,fa["n"],fa["center_d"])
     d,k = c["direction"].normalized(),c["out_a"].normalized()
     w,h,g = [mm_to_bu(scene,q[x]) for x in ("pin_width","pin_depth","pin_gap")]
     t = fa["thickness"]
@@ -1269,7 +1270,8 @@ def _key_joint(scene,settings,r,q,a,b,fa,fb):
         for pt in profile(g):
             if (pt-mid).dot(k)*sign>0 and not _frame_contains_2d(fr,(pt.dot(fr["u"]),pt.dot(fr["v"]))):
                 raise RuntimeError("插销深度超过板面")
-        tool = _make_prism_helper(scene,r.joint_id,obj,"DIFFERENCE","FF_Key",profile(g),fr["n"],t+4*_joint_epsilon(scene))
+        section = [_project_point_to_plane(pt,fr["n"],fr["center_d"]) for pt in profile(g)]
+        tool = _make_prism_helper(scene,r.joint_id,obj,"DIFFERENCE","FF_Key",section,fr["n"],fr["thickness"]+4*_joint_epsilon(scene))
         _add_joint_boolean(obj,tool,r.joint_id,"DIFFERENCE","KEY")
     r.extra_geometry = _prism_geometry("插销",profile(0),fa["n"],t)
     return 2,"独立双燕尾插销"
@@ -1881,6 +1883,8 @@ def _require_current_joint(scene, r):
         raise RuntimeError("缺少连接配件，请重算连接")
     if r.joint_type in EXTRA_MODES and r.insert.get("ff_bound")!=_bound_state(r.insert):
         raise RuntimeError(f"{r.insert.name} 配件几何或位置已变，请重算连接")
+    if r.joint_type=="KEY" and r.key_geometry_version<1:
+        raise RuntimeError("旧版独立插销请先同步工程，以校正槽深和插销位置")
     if r.joint_type=="H_CLASP" and r.h_geometry_version<1:
         raise RuntimeError("旧版 H 扣插请先同步工程，以校正实体化方向")
     if not _joint_matches(r, a, b, scene):
@@ -2191,6 +2195,8 @@ def _update_insert(r,staged):
 
 
 def _commit_joint(record, staged):
+    if staged.joint_type=="KEY":
+        record.key_geometry_version=1
     if staged.joint_type=="H_CLASP":
         record.h_geometry_version=1
     if staged.joint_type in EXTRA_MODES:
@@ -4576,6 +4582,7 @@ class FLATFAB_PG_JointRecord(PropertyGroup):
     joint_state: StringProperty()
     helper_count: IntProperty()
     pair_number: IntProperty(default=0)
+    key_geometry_version: IntProperty(default=0)
     h_geometry_version: IntProperty(default=0)
     joint_id: StringProperty(name="连接 ID")
     name: StringProperty(name="连接名称")
