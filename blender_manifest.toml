@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "flatfab_plate_flatten"
-version = "3.0.1"
+version = "3.0.2"
 name = "FlatFab Plate Flatten"
 tagline = "Plate joints, clipping, flattening, layout export and UV sync"
 maintainer = "OpenAI"
@@ -11,4 +11,4 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Export SVG DXF and PDF manufacturing files selected by the user"
+files = "Import and export material libraries and manufacturing files"

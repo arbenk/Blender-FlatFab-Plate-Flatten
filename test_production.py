@@ -683,3 +683,59 @@ for page in ('PARTS','JOINTS','LAYOUT','OUTPUT'):
  assert p.pin_width==9
 assert f.create_joint()=={'FINISHED'} and len(s.flatfab_joints)==1
 print('WORKFLOW UI PASS')
+s=bpy.data.scenes.new('Library')
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+p.output_collection="MixedStock"
+assert f.stock_defaults()=={'FINISHED'} and len(p.stock_presets)==12
+p.stock_pick='透明亚克力 3mm'
+assert p.stock_name=='透明亚克力 3mm' and p.solidify_thickness_mm==3 and p.kerf_mm==0
+p.kerf_mm=.12
+assert f.stock(action='SAVE')=={'FINISHED'}
+assert f.stock_defaults()=={'FINISHED'} and len(p.stock_presets)==12
+with tempfile.TemporaryDirectory() as tmp:
+ path=str(pathlib.Path(tmp)/"多组.json")
+ assert f.stock_export(filepath=path)=={'FINISHED'}
+ p.stock_presets.clear()
+ assert f.stock_import(filepath=path)=={'FINISHED'}
+ assert f.stock_import(filepath=path)=={'FINISHED'} and len(p.stock_presets)==12
+p.stock_pick='桦木多层板 5mm'
+assert p.solidify_thickness_mm==5 and not p.stock_rotate
+p.stock_pick='透明亚克力 3mm'
+assert abs(p.kerf_mm-.12)<.00001 and p.stock_rotate
+a=plate("Thin",(40,25,3),(0,0,0))
+b=plate("Thick",(40,25,5),(80,0,0))
+a.select_set(True)
+assert f.match_stock()=={'FINISHED'}
+assert not a.get('flatfab_stock') and not b.get('flatfab_stock')
+b.select_set(False)
+assert f.set_stock()=={'FINISHED'}
+b.select_set(True)
+a.select_set(False)
+p.stock_pick="透明亚克力 5mm"
+assert f.set_stock()=={'FINISHED'}
+a.select_set(True)
+p.multi_sheet=p.use_sheet_size=True
+assert f.flatten_selected()=={'FINISHED'}
+flats=m.generated_objects(bpy.data.collections[p.output_collection])
+assert {m._stock_key(s,x)[1] for x in flats}=={3,5}
+assert len(m._sheet_report(s,flats))==2
+bpy.ops.object.select_all(action='DESELECT')
+a.select_set(True)
+b.select_set(True)
+p.stock_name=''
+assert f.set_stock()=={'FINISHED'}
+assert 'ff_kerf_mm' not in a
+p.stock_presets.clear()
+for thick in (3,5):
+ p.stock_name=f"Wood {thick}"
+ p.solidify_thickness_mm=thick
+ assert f.stock(action="SAVE")=={'FINISHED'}
+assert f.match_stock()=={'FINISHED'}
+assert a["flatfab_stock"]=="Wood 3" and b["flatfab_stock"]=="Wood 5"
+assert a.dimensions.z==3 and b.dimensions.z==5
+for key in p.bl_rna.properties.keys():
+ if key.startswith(('gauge_','nut_','hole_','pin_','rail_','lock_')) and key!='lock_group_name':
+  assert p.bl_rna.properties[key].description,key
+print("MIXED STOCK AND TOOLTIPS PASS")

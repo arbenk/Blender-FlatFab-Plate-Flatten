@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 1)
+ADDON_VERSION = (3, 0, 2)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -2423,9 +2423,18 @@ def _multi(p):
     return p.use_sheet_size and p.multi_sheet
 
 
+STOCK_MARKS = ("stock_color","stock_rotate","stock_mirror","stock_price","cut_price","engrave_price","kerf_mm")
+
+
+def _clear_stock(obj):
+    for key in ("flatfab_stock", *("ff_"+field for field in STOCK_MARKS)):
+        if key in obj:
+            del obj[key]
+
+
 def _assign_stock(obj,p):
     obj["flatfab_stock"] = p.stock_name.strip()
-    for field in ("stock_color","stock_rotate","stock_mirror","stock_price","cut_price","engrave_price","kerf_mm"):
+    for field in STOCK_MARKS:
         obj["ff_"+field] = getattr(p,field)
 
 
@@ -2601,6 +2610,7 @@ def _aux_lines(scene,flat):
 class FLATFAB_OT_line(Operator):
     bl_idname="flatfab.line"
     bl_label="加工标记线"
+    bl_description="按线号管理当前展平件的标记线。写入后随展平件移动，仅 SVG 和 DXF 支持"
     bl_options={"UNDO"}
     action: EnumProperty(items=[("SAVE","记录",""),("LOAD","载入",""),("REMOVE","删除","")])
 
@@ -2964,10 +2974,61 @@ def _pack_many(scene, objects, preserve=False, initial=False):
             "sheets":sum(bool(page["rects"]) for page in pages)}
 
 
+class FLATFAB_OT_match_stock(Operator):
+    bl_idname="flatfab.match_stock"
+    bl_label="按板厚匹配"
+    bl_description="按实测厚度匹配选中的未标记原板，精确到 0.001 mm。同厚多种、无匹配或已标记时跳过，不改几何。混合板厚请用多张排版"
+    bl_options={"UNDO"}
+
+    def execute(self,context):
+        scene=context.scene
+        p=scene.flatfab_settings
+        plates=_selected_plates(context)
+        if not plates or not p.stock_presets:
+            self.report({"WARNING"},"请先保存或导入材料，再选中原板")
+            return {"CANCELLED"}
+        by_size={}
+        for item in p.stock_presets:
+            values=json.loads(item.values)
+            by_size.setdefault(round(values["solidify_thickness_mm"],3),[]).append((item.name,values))
+        applied=0
+        skipped=[]
+        context.view_layer.update()
+        for obj in plates:
+            if obj.get("flatfab_stock") or obj.library:
+                skipped.append(obj.name+" 已标记或只读")
+                continue
+            try:
+                frame=joint_plate_frame(obj,scene,p)
+                size=round(bu_to_mm(scene,frame["thickness"]),3)
+            except (RuntimeError,ValueError):
+                skipped.append(obj.name+" 无法识别厚度")
+                continue
+            choices=by_size.get(size,[])
+            if len(choices)!=1:
+                reason="同厚多种" if choices else "无匹配"
+                skipped.append(f"{obj.name} {size:g} mm {reason}")
+                continue
+            name,values=choices[0]
+            _clear_stock(obj)
+            obj["flatfab_stock"]=name
+            for key in STOCK_MARKS:
+                if key in values:
+                    obj["ff_"+key]=values[key]
+            applied+=1
+        message=f"匹配 {applied} 件，跳过 {len(skipped)} 件"
+        if skipped:
+            message+="。"+" / ".join(skipped)
+        scene.flatfab_last_result=message
+        self.report({"WARNING"} if skipped else {"INFO"},message[:220])
+        return {"FINISHED"}
+
+
+
 class FLATFAB_OT_set_stock(Operator):
     bl_idname = "flatfab.set_stock"
     bl_label = "标记材料"
-    bl_description = "对选中原板标记当前材料名称，不改厚度。留空可清除标记"
+    bl_description = "将当前名称、颜色、方向限制、切缝和价格写入全部选中原板，不改厚度。混合规格请分组选取，留空可清除标记"
     bl_options = {"UNDO"}
 
     def execute(self, context):
@@ -2976,7 +3037,10 @@ class FLATFAB_OT_set_stock(Operator):
             self.report({"WARNING"}, "请选择原板")
             return {"CANCELLED"}
         for obj in objects:
-            _assign_stock(obj,context.scene.flatfab_settings)
+            if context.scene.flatfab_settings.stock_name.strip():
+                _assign_stock(obj,context.scene.flatfab_settings)
+            else:
+                _clear_stock(obj)
         self.report({"INFO"}, f"已更新 {len(objects)} 件材料标记")
         return {"FINISHED"}
 
@@ -4139,6 +4203,13 @@ def _mark_positions(scene,obj):
 class FLATFAB_OT_holes(Operator):
     bl_idname = "flatfab.holes"
     bl_label = "参数化开孔"
+
+    @classmethod
+    def description(cls,context,properties):
+        return {"APPLY":"按当前编号在选中原板生成或替换孔组，已有排版请同步工程",
+                "LOAD":"按孔组编号读回选中原板的孔型、尺寸和阵列参数",
+                "DELETE":"删除选中原板上的当前孔组，其他孔组保持不变"}[properties.action]
+
     bl_options = {"UNDO"}
     action: EnumProperty(items=(("APPLY","生成或更新",""),("LOAD","载入",""),("DELETE","移除","")))
 
@@ -4824,9 +4895,63 @@ STOCK_FIELDS = ("nominal_mm", "solidify_thickness_mm", "kerf_mm", "joint_fit_mm"
                 "stock_color","stock_price","cut_price","engrave_price","outline_radius_mm","bevel_mm","joint_lead_mm")
 
 
+def _load_stock(p,item):
+    values=json.loads(item.values)
+    p.stock_name=item.name
+    for key in STOCK_FIELDS:
+        if key in values:
+            setattr(p,key,values[key])
+
+
+def _pick_stock(self,context):
+    item=self.stock_presets.get(self.stock_pick)
+    if item is not None:
+        _load_stock(self,item)
+    if self.stock_pick:
+        self.stock_pick=""
+
+
+
+DEFAULT_STOCK = (
+    ("透明亚克力", "透明", (2,3,4,5), True, True),
+    ("黑色亚克力", "黑色", (3,5), True, True),
+    ("镜面亚克力", "镜面", (3,), True, False),
+    ("桦木多层板", "原木", (3,5,6), False, False),
+    ("MDF 密度板", "本色", (3,6), True, True),
+)
+
+
+class FLATFAB_OT_stock_defaults(Operator):
+    bl_idname="flatfab.stock_defaults"
+    bl_label="添加常用材料"
+    bl_description="添加 12 组可编辑的亚克力、多层板与 MDF 起始预设。同名跳过，实测厚度暂按标称值，切缝和价格需自行校准"
+    bl_options={"UNDO"}
+
+    def execute(self,context):
+        p=context.scene.flatfab_settings
+        base={key:p.bl_rna.properties[key].default for key in STOCK_FIELDS}
+        count=0
+        for title,color,sizes,rotate,mirror in DEFAULT_STOCK:
+            for mm in sizes:
+                name=f"{title} {mm}mm"
+                if p.stock_presets.get(name) is not None:
+                    continue
+                values=dict(base, nominal_mm=mm, solidify_thickness_mm=mm,
+                            joint_tolerance_mm=mm/2, joint_radius_mm=mm/2,
+                            stock_rotate=rotate,stock_mirror=mirror,stock_color=color)
+                item=p.stock_presets.add()
+                item.name=name
+                item.values=json.dumps(values,ensure_ascii=False)
+                count+=1
+        self.report({"INFO"},f"新增 {count} 组，共 {len(p.stock_presets)} 组。请选用后校准实测厚度与切缝")
+        return {"FINISHED"}
+
+
+
 class FLATFAB_OT_stock_export(Operator,ExportHelper):
     bl_idname="flatfab.stock_export"
     bl_label="导出材料库"
+    bl_description="将当前场景已保存的全部预设写入同一个 JSON 文件。先点保存，未保存的修改不会导出"
     filename_ext=".json"
     filter_glob:StringProperty(default="*.json",options={"HIDDEN"})
 
@@ -4837,8 +4962,11 @@ class FLATFAB_OT_stock_export(Operator,ExportHelper):
             data={item.name:json.loads(item.values) for item in presets}
             if not data:
                 raise ValueError("请先保存材料预设")
-            Path(bpy.path.ensure_ext(self.filepath,".json")).write_text(
-                json.dumps({"FlatFab":1,"materials":data},ensure_ascii=False,indent=2),encoding="utf8")
+            payload=json.dumps({"FlatFab":1,"materials":data},ensure_ascii=False).encode("utf8")
+            if len(payload)>2_000_000:
+                raise ValueError("材料库超过 2 MB 导入上限，请精简后再导出")
+            Path(bpy.path.ensure_ext(self.filepath,".json")).write_bytes(payload)
+            self.report({"INFO"},f"已导出全部 {len(data)} 组材料")
         except (ValueError,OSError) as exc:
             self.report({"WARNING"},str(exc))
             return {"CANCELLED"}
@@ -4848,6 +4976,7 @@ class FLATFAB_OT_stock_export(Operator,ExportHelper):
 class FLATFAB_OT_stock_import(Operator,ImportHelper):
     bl_idname="flatfab.stock_import"
     bl_label="导入材料库"
+    bl_description="一次导入 JSON 中的全部材料，不限组数，单文件最多 2 MB。同名保留本地预设。导入后通过搜索框选用材料"
     bl_options={"UNDO"}
     filter_glob:StringProperty(default="*.json",options={"HIDDEN"})
 
@@ -4857,7 +4986,7 @@ class FLATFAB_OT_stock_import(Operator,ImportHelper):
         try:
             raw=Path(self.filepath)
             if raw.stat().st_size>2_000_000:
-                raise ValueError("材料文件过大")
+                raise ValueError("单个材料库文件不能超过 2 MB")
             data=json.loads(raw.read_text(encoding="utf-8-sig"))
             if not isinstance(data,dict) or data.get("FlatFab")!=1 or not isinstance(data.get("materials"),dict):
                 raise ValueError("不是 FlatFab 材料文件")
@@ -4884,7 +5013,7 @@ class FLATFAB_OT_stock_import(Operator,ImportHelper):
             item=p.stock_presets.add()
             item.name=name
             item.values=values
-        self.report({"INFO"},f"新增 {len(pending)} 种材料，同名保留原预设")
+        self.report({"INFO"},f"新增 {len(pending)} 组，同名跳过 {len(data['materials'])-len(pending)} 组，共 {len(p.stock_presets)} 组")
         return {"FINISHED"}
 
 
@@ -4893,6 +5022,12 @@ class FLATFAB_OT_stock(Operator):
     bl_idname = "flatfab.stock"
     bl_label = "工程材料预设"
     bl_options = {"UNDO"}
+    @classmethod
+    def description(cls,context,properties):
+        return {"SAVE":"保存当前参数。同名会更新，保留多个厚度时请分别命名，如透明板 3mm、透明板 5mm",
+                "LOAD":"重新载入同名预设，放弃面板中未保存的材料修改",
+                "REMOVE":"从当前场景移除同名预设，保留原板上的已有标记"}[properties.action]
+
     action: EnumProperty(items=(("SAVE","保存",""), ("LOAD","载入",""), ("REMOVE","删除","")))
 
     def execute(self, context):
@@ -4912,10 +5047,7 @@ class FLATFAB_OT_stock(Operator):
             self.report({"WARNING"}, "请先选择已保存的材料")
             return {"CANCELLED"}
         elif self.action == "LOAD":
-            values = json.loads(item.values)
-            for k in STOCK_FIELDS:
-                if k in values:
-                    setattr(p, k, values[k])
+            _load_stock(p,item)
             self.report({"INFO"}, "已载入材料参数，使用实体化应用实测厚度")
         else:
             presets.remove(presets.find(name))
@@ -4973,6 +5105,7 @@ def _sample_tab(p,length):
 class FLATFAB_OT_calibrate(Operator):
     bl_idname="flatfab.calibrate"
     bl_label="保存试配"
+    bl_description="输入试切后最合适的槽宽，按（槽宽 − 实测板厚）÷ 2 计算厚度单侧余量，保存或覆盖同名预设。已有连接需另行更新"
     bl_options={"UNDO"}
 
     def execute(self,context):
@@ -5096,75 +5229,76 @@ class FLATFAB_PG_Settings(PropertyGroup):
     min_web: FloatProperty(name="最窄留料",min=0,description="毫米，0 关闭。按平行或相向边之间的距离筛查")
     min_hole: FloatProperty(name="最小孔宽",min=0,description="毫米，按孔的最小包围宽度筛查")
     travel_check: FloatProperty(name="抽出距离",min=0,description="沿世界坐标轴试抽活动板，0 关闭")
-    travel_axis: EnumProperty(name="抽出方向",items=[(x,x,"") for x in ("+Z","-Z","+X","-X","+Y","-Y")])
-    travel_steps: IntProperty(name="采样",min=2,max=64,default=8)
+    travel_axis: EnumProperty(description='沿世界坐标轴试抽最后选中的活动原板，正负号决定方向', name="抽出方向",items=[(x,x,"") for x in ("+Z","-Z","+X","-X","+Y","-Y")])
+    travel_steps: IntProperty(description='把抽出距离分成多少步逐次检查。增加采样可减少漏检，也会增加耗时', name="采样",min=2,max=64,default=8)
     findings: StringProperty(options={"SKIP_SAVE"})
     finding_index: IntProperty(default=0,options={"SKIP_SAVE"})
-    outline_scope: EnumProperty(name="外角范围",items=[("ALL","全部外角",""),("TOP","上侧",""),("BOTTOM","下侧",""),("LEFT","左侧",""),("RIGHT","右侧","")])
-    outline_contacts: BoolProperty(name="避让接触边",default=True)
+    outline_scope: EnumProperty(description='按板件投影选择需倒圆的外角范围，单侧只处理该方向最外侧的角', name="外角范围",items=[("ALL","全部外角",""),("TOP","上侧",""),("BOTTOM","下侧",""),("LEFT","左侧",""),("RIGHT","右侧","")])
+    outline_contacts: BoolProperty(description='跳过靠近连接板接触面的外角，减少圆角对配合的影响', name="避让接触边",default=True)
     outline_margin: FloatProperty(name="额外避让",min=0,description="孔槽和插齿周围的额外保护距离")
-    mark_color: bpy.props.FloatVectorProperty(name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.13,0.46,0.86))
-    mark_aci: IntProperty(name="色号",min=1,max=255,default=4)
-    mark_width: FloatProperty(name="线宽",min=.01,default=.1)
-    score_color: bpy.props.FloatVectorProperty(name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.7,0.2,0.8))
-    score_aci: IntProperty(name="色号",min=1,max=255,default=5)
-    score_width: FloatProperty(name="线宽",min=.01,default=.1)
-    guide_color: bpy.props.FloatVectorProperty(name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(.5,.5,.5))
-    guide_aci: IntProperty(name="色号",min=1,max=255,default=9)
-    guide_width: FloatProperty(name="线宽",min=.01,default=.1)
-    engrave_color: bpy.props.FloatVectorProperty(name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0,0))
-    engrave_aci: IntProperty(name="色号",min=1,max=255,default=3)
-    engrave_width: FloatProperty(name="线宽",min=.01,default=.1)
-    sheet_color: bpy.props.FloatVectorProperty(name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0,0))
-    sheet_aci: IntProperty(name="色号",min=1,max=255,default=8)
-    sheet_width: FloatProperty(name="线宽",min=.01,default=.1)
-    aux_layer: EnumProperty(name="图层",items=[(k,k,"") for k in ("MARK","SCORE","GUIDE","ENGRAVE","SHEET")])
-    aux_x: FloatProperty(name="起 X",default=5)
-    aux_y: FloatProperty(name="起 Y",default=5)
-    aux_u: FloatProperty(name="终 X",default=15)
-    aux_v: FloatProperty(name="终 Y",default=5)
-    aux_index: IntProperty(name="线号",default=1,min=1)
-    aux_show: BoolProperty(name="标记与浅刻线")
-    engrave_price: FloatProperty(name="刻线 / m",min=0)
-    joint_labels: BoolProperty(name="标注连接号")
-    bill_group: BoolProperty(name="合并相同轮廓")
+    mark_color: bpy.props.FloatVectorProperty(description='标记的 SVG 颜色，便于加工软件识别', name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.13,0.46,0.86))
+    mark_aci: IntProperty(description='标记的 DXF 颜色索引，范围 1 至 255', name="色号",min=1,max=255,default=4)
+    mark_width: FloatProperty(description='标记的输出线宽（mm），不改变切缝补偿', name="线宽",min=.01,default=.1)
+    score_color: bpy.props.FloatVectorProperty(description='浅刻线的 SVG 颜色，便于加工软件识别', name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.7,0.2,0.8))
+    score_aci: IntProperty(description='浅刻线的 DXF 颜色索引，范围 1 至 255', name="色号",min=1,max=255,default=5)
+    score_width: FloatProperty(description='浅刻线的输出线宽（mm），不改变切缝补偿', name="线宽",min=.01,default=.1)
+    guide_color: bpy.props.FloatVectorProperty(description='参考线的 SVG 颜色，便于加工软件识别', name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(.5,.5,.5))
+    guide_aci: IntProperty(description='参考线的 DXF 颜色索引，范围 1 至 255', name="色号",min=1,max=255,default=9)
+    guide_width: FloatProperty(description='参考线的输出线宽（mm），不改变切缝补偿', name="线宽",min=.01,default=.1)
+    engrave_color: bpy.props.FloatVectorProperty(description='雕刻的 SVG 颜色，便于加工软件识别', name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0,0))
+    engrave_aci: IntProperty(description='雕刻的 DXF 颜色索引，范围 1 至 255', name="色号",min=1,max=255,default=3)
+    engrave_width: FloatProperty(description='雕刻的输出线宽（mm），不改变切缝补偿', name="线宽",min=.01,default=.1)
+    sheet_color: bpy.props.FloatVectorProperty(description='板框的 SVG 颜色，便于加工软件识别', name="颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0,0))
+    sheet_aci: IntProperty(description='板框的 DXF 颜色索引，范围 1 至 255', name="色号",min=1,max=255,default=8)
+    sheet_width: FloatProperty(description='板框的输出线宽（mm），不改变切缝补偿', name="线宽",min=.01,default=.1)
+    aux_layer: EnumProperty(description='选择标记、浅刻、参考、雕刻或板框。板框只能设置样式，不能写入自定义线', name="图层",items=[(k,k,"") for k in ("MARK","SCORE","GUIDE","ENGRAVE","SHEET")])
+    aux_x: FloatProperty(description='线段起点 X，相对展平件局部原点输入毫米坐标', name="起 X",default=5)
+    aux_y: FloatProperty(description='线段起点 Y，相对展平件局部原点输入毫米坐标', name="起 Y",default=5)
+    aux_u: FloatProperty(description='线段终点 X，相对展平件局部原点输入毫米坐标', name="终 X",default=15)
+    aux_v: FloatProperty(description='线段终点 Y，相对展平件局部原点输入毫米坐标', name="终 Y",default=5)
+    aux_index: IntProperty(description='当前展平件的线段编号。相同编号覆盖，换新编号后写入可追加线段', name="线号",default=1,min=1)
+    aux_show: BoolProperty(description='展开自定义图层参数。选中展平件后按局部毫米坐标写入线段', name="标记与浅刻线")
+    engrave_price: FloatProperty(description='每米矢量刻线价格，仅统计 SCORE 与 ENGRAVE 线段，不含文字', name="刻线 / m",min=0)
+    joint_labels: BoolProperty(description='在零件文字旁显示关联的连接号，建议先自动编号再导出', name="标注连接号")
+    bill_group: BoolProperty(description='合并同张板上材料、厚度、镜像状态及轮廓等一致的零件，汇总数量和费用', name="合并相同轮廓")
     reuse_offcut: BoolProperty(name="优先利用余料",description="第一张板只用左下角指定的可用矩形，后续使用整张板材")
-    offcut_w: FloatProperty(name="可用宽",min=1,default=100)
-    offcut_h: FloatProperty(name="可用高",min=1,default=100)
-    stock_rotate: BoolProperty(name="允许旋转",default=True)
-    stock_mirror: BoolProperty(name="允许镜像",default=True)
-    stock_color: StringProperty(name="颜色")
-    stock_price: FloatProperty(name="材料 / m²",min=0)
-    cut_price: FloatProperty(name="切割 / m",min=0)
+    offcut_w: FloatProperty(description='第一张余料可用矩形宽度（mm），不能超过整板宽度', name="可用宽",min=1,default=100)
+    offcut_h: FloatProperty(description='第一张余料可用矩形高度（mm），不能超过整板高度', name="可用高",min=1,default=100)
+    stock_rotate: BoolProperty(description='允许自动排版或手动旋转 90°。有纹理方向要求时关闭，然后重新标记原板', name="允许旋转",default=True)
+    stock_mirror: BoolProperty(description='允许翻转排版方向。单面覆膜、镜面或有字图案建议关闭并重新标记', name="允许镜像",default=True)
+    stock_color: StringProperty(description='输入颜色或饰面。同材料不同颜色将在多张排版时分开', name="颜色")
+    stock_price: FloatProperty(description='每平方米材料单价，按零件净面积估算费用，不含余料损耗。0 表示不计费', name="材料 / m²",min=0)
+    cut_price: FloatProperty(description='每米切割费用，乘以补偿后的刀路长度计入 BOM。0 表示不计费', name="切割 / m",min=0)
     stock_kerf: BoolProperty(name="按板补偿",description="使用各原板标记时保存的切缝全宽，未标记时使用当前值")
-    gauge_range: BoolProperty(name="指定范围")
-    gauge_start: FloatProperty(name="起宽",min=.01,default=2.85,precision=3)
-    gauge_end: FloatProperty(name="终宽",min=.01,default=3.15,precision=3)
-    gauge_radius: FloatProperty(name="槽底圆角",min=0,precision=2)
-    gauge_tab: BoolProperty(name="配套插齿")
-    gauge_choice: FloatProperty(name="试配槽宽",default=3,min=.01,precision=3)
-    stock_name: StringProperty(name="材料名", description="在当前场景内按名称保存或更新预设")
-    nominal_mm: FloatProperty(name="标称厚度", min=0.01, default=3, precision=3)
+    gauge_range: BoolProperty(description='开启后自定起宽和终宽，最多 128 槽。关闭后以实测板厚为中心向两侧递增、递减', name="指定范围")
+    gauge_start: FloatProperty(description='最窄槽宽（mm），例如 2.85。必须大于零和启用的切缝全宽', name="起宽",min=.01,default=2.85,precision=3)
+    gauge_end: FloatProperty(description='最宽槽宽（mm），不得小于起宽。步长不能整除时，最后一槽仍取终宽', name="终宽",min=.01,default=3.15,precision=3)
+    gauge_radius: FloatProperty(description='槽底两角的半径（mm）。0 为直角，自动限制在半槽宽与槽深以内', name="槽底圆角",min=0,precision=2)
+    gauge_tab: BoolProperty(description='同时生成同厚试插片。试切后将插齿逐槽试插，找出松紧合适的槽宽', name="配套插齿")
+    gauge_choice: FloatProperty(description='填入实际试插最合适的槽宽（mm）。例如实测板厚 3、槽宽 3.10，点保存试配得到单侧余量 0.05', name="试配槽宽",default=3,min=.01,precision=3)
+    stock_pick: StringProperty(name="选用材料",description="搜索已保存的材料，选中立即载入厚度、公差、切缝、板材规格和单价。不会自动修改模型",update=_pick_stock,options={"SKIP_SAVE"})
+    stock_name: StringProperty(name="材料名", description="用名称区分预设，例如透明亚克力 3mm 和透明亚克力 5mm。同名更新，换名另存")
+    nominal_mm: FloatProperty(description='材料标称厚度（mm），用于记录规格。实体化和按板厚匹配使用实测厚度', name="标称厚度", min=0.01, default=3, precision=3)
     kerf_mm: FloatProperty(name="切缝全宽", min=0, default=0, precision=3,
                            description="实际切缝全宽，导出时每侧补偿一半")
     use_kerf: BoolProperty(name="切缝补偿", default=False,
                            description="仅偏移导出刀线，请关闭加工软件中的同类补偿")
-    gauge_step_mm: FloatProperty(name="步长", min=0.001, default=0.05, precision=3)
+    gauge_step_mm: FloatProperty(description='相邻槽宽的增量（mm）。例如从 2.85 到 3.15，步长 0.05 生成 7 槽', name="步长", min=0.001, default=0.05, precision=3)
     gauge_labels: BoolProperty(name="刻字", default=False, description="SVG 蓝色文字单独分组，请在加工软件中设为雕刻")
-    gauge_pairs: IntProperty(name="每侧档数", min=1, max=15, default=3)
-    gauge_depth_mm: FloatProperty(name="槽深", min=1, default=12)
+    gauge_pairs: IntProperty(description='实测板厚两侧各生成几档。设为 3 时加上中心槽共 7 槽，斜角端最窄', name="每侧档数", min=1, max=15, default=3)
+    gauge_depth_mm: FloatProperty(description='从试片开口边到槽底的距离（mm），也决定配套插齿的伸出长度', name="槽深", min=1, default=12)
 
     output_collection: StringProperty(
         name="输出 Collection",
         default="FLAT_LAYOUT",
         description="展平结果存放位置",
     )
-    prefix: StringProperty(name="名称前缀", default="FLAT_")
+    prefix: StringProperty(description='新建展平件的名称前缀，用于在大纲视图中区分原板与刀线', name="名称前缀", default="FLAT_")
     solidify_thickness_mm: FloatProperty(
         name="板厚 (mm)", default=3.0, min=0.001, soft_max=100.0, precision=3,
-        description="添加/更新实体化修改器时使用的实际板厚",
+        description="输入实测板厚（mm），用于实体化、试片中心槽和厚度匹配。载入材料不会改变现有板厚",
     )
-    solidify_offset: EnumProperty(
+    solidify_offset: EnumProperty(description='沿板面法线正向或反向增加板厚。若插槽开在错误一侧，请检查法线与偏移',
         name="实体化偏移",
         items=(("POSITIVE", "+1", "沿板面正法线实体化"), ("NEGATIVE", "-1", "沿板面反法线实体化")),
         default="POSITIVE",
@@ -5188,10 +5322,10 @@ class FLATFAB_PG_Settings(PropertyGroup):
         max=15.0,
         precision=2,
     )
-    plane_tolerance_mm: FloatProperty(
+    plane_tolerance_mm: FloatProperty(description='判断顶点是否位于同一板面的距离容差（mm）',
         name="平面距离容差 (mm)", default=0.05, min=0.001, soft_max=2.0, precision=3
     )
-    gap_mm: FloatProperty(
+    gap_mm: FloatProperty(description='相邻零件之间预留的净间距（mm），多张排版会同时考虑切缝',
         name="零件间距 (mm)", default=10.0, min=0.0, soft_max=100.0, precision=2
     )
     row_width_mm: FloatProperty(
@@ -5203,39 +5337,39 @@ class FLATFAB_PG_Settings(PropertyGroup):
         precision=1,
     )
     usage_report: StringProperty(options={"SKIP_SAVE"})
-    show_usage: BoolProperty(name="上次统计",default=True)
+    show_usage: BoolProperty(description='显示上一次利用率统计，调整排版后请重新统计', name="上次统计",default=True)
     contour_nesting: BoolProperty(name="利用凹口与内孔", default=False,
                                  description="尝试按真实轮廓嵌套，复杂零件计算较慢，请复核切割顺序")
-    number_prefix: StringProperty(name="编号前缀",default="P",maxlen=16)
-    label_mode: EnumProperty(name="标注", items=(("NAME","名称",""),("CODE","编号","未编号则用名称"),
+    number_prefix: StringProperty(description='零件号的开头，例如 P 会生成 P001、P002。已有同前缀编号尽量保留', name="编号前缀",default="P",maxlen=16)
+    label_mode: EnumProperty(description='选择导出时显示编号、名称或两者。未编号时使用原板名', name="标注", items=(("NAME","名称",""),("CODE","编号","未编号则用名称"),
                              ("BOTH","编号与名称","")),default="NAME")
-    split_cuts: BoolProperty(name="分层切割",default=False)
-    inner_color: bpy.props.FloatVectorProperty(name="内孔颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0.4,1))
-    outer_color: bpy.props.FloatVectorProperty(name="外框颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.95,0.1,0))
-    inner_width: FloatProperty(name="内孔线宽",default=0.1,min=0.001,precision=3)
-    inner_aci: IntProperty(name="内孔色号",min=1,max=255,default=5)
-    outer_aci: IntProperty(name="外框色号",min=1,max=255,default=1)
-    nut_edge: EnumProperty(name="开口边",items=[(k,n,"") for k,n in zip("BTRL","下上右左")])
-    nut_spec: EnumProperty(name="规格",items=[(k,k,"") for k in ("M3","M4","M5","手动")])
-    nut_width: FloatProperty(name="螺母宽",default=5.7,min=.1)
-    nut_height: FloatProperty(name="螺母厚",default=2.6,min=.1)
-    nut_depth: FloatProperty(name="距边",default=6,min=.1)
-    nut_bore: FloatProperty(name="孔径",default=3.3,min=.1)
-    hole_group: IntProperty(name="孔组",min=1,default=1)
-    hole_kind: EnumProperty(name="孔型",items=(("CIRCLE","圆孔",""),("RECT","矩形",""),("ROUND","圆角矩形",""),
+    split_cuts: BoolProperty(description='把内孔和外轮廓分成独立切割图层，方便在加工软件中先切内孔', name="分层切割",default=False)
+    inner_color: bpy.props.FloatVectorProperty(description='内孔的 SVG 颜色，便于加工软件识别', name="内孔颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0,0.4,1))
+    outer_color: bpy.props.FloatVectorProperty(description='外框的 SVG 颜色，便于加工软件识别', name="外框颜色",subtype="COLOR_GAMMA",size=3,min=0,max=1,default=(0.95,0.1,0))
+    inner_width: FloatProperty(description='内孔的输出线宽（mm），不改变切缝补偿', name="内孔线宽",default=0.1,min=0.001,precision=3)
+    inner_aci: IntProperty(description='内孔的 DXF 颜色索引，范围 1 至 255', name="内孔色号",min=1,max=255,default=5)
+    outer_aci: IntProperty(description='外框的 DXF 颜色索引，范围 1 至 255', name="外框色号",min=1,max=255,default=1)
+    nut_edge: EnumProperty(description='选择螺丝从哪条直边进入，方向按板件局部投影判断。横移沿选定边计算', name="开口边",items=[(k,n,"") for k,n in zip("BTRL","下上右左")])
+    nut_spec: EnumProperty(description='M3、M4、M5 提供起始尺寸，选择手动可按实物调整螺母宽、厚和螺丝通道宽', name="规格",items=[(k,k,"") for k in ("M3","M4","M5","手动")])
+    nut_width: FloatProperty(description='螺母对边宽加装配间隙（mm），决定横向卡槽宽度，必须大于螺丝孔径', name="螺母宽",default=5.7,min=.1)
+    nut_height: FloatProperty(description='沿螺丝轴向的螺母厚度加间隙（mm），决定横向卡槽占用的深度', name="螺母厚",default=2.6,min=.1)
+    nut_depth: FloatProperty(description='从开口板边到螺母槽近边的距离（mm），不含螺母厚度。根据螺丝长度和留边调整', name="距边",default=6,min=.1)
+    nut_bore: FloatProperty(description='螺丝通过的直槽宽度（mm），应按螺杆外径和所需间隙设置', name="孔径",default=3.3,min=.1)
+    hole_group: IntProperty(description='同一原板内的孔组编号。相同编号更新，换新编号可保留已有孔组', name="孔组",min=1,default=1)
+    hole_kind: EnumProperty(description='选择通孔、沉头标记或 T 型螺母槽。沉头仅附加 SVG 与 DXF 参考圆，需另行加工', name="孔型",items=(("CIRCLE","圆孔",""),("RECT","矩形",""),("ROUND","圆角矩形",""),
                     ("SLOT","长圆孔",""),("SINK","沉头标记","通孔加 SVG/DXF 沉头标记"),("CUSTOM","自定义",""),("NUT","T 型螺母槽","")))
-    hole_x: FloatProperty(name="横移",default=0)
-    hole_y: FloatProperty(name="纵移",default=0)
-    hole_angle: FloatProperty(name="旋转 °",default=0)
-    hole_w: FloatProperty(name="宽",min=0.01,default=6)
-    hole_h: FloatProperty(name="高",min=0.01,default=4)
-    hole_mark: FloatProperty(name="沉头直径",min=0.01,default=10)
-    hole_r: FloatProperty(name="圆角",min=0.01,default=1)
-    hole_nx: IntProperty(name="列数",min=1,max=64,default=1)
-    hole_ny: IntProperty(name="行数",min=1,max=64,default=1)
-    hole_dx: FloatProperty(name="列距",min=0.01,default=12)
-    hole_dy: FloatProperty(name="行距",min=0.01,default=12)
-    hole_points: StringProperty(name="轮廓",default="-4,-3;4,-3;0,4")
+    hole_x: FloatProperty(description='相对板面中心的水平偏移（mm）。T 型螺母槽沿开口边移动，0 表示居中', name="横移",default=0)
+    hole_y: FloatProperty(description='相对板面中心的垂直偏移（mm），移动整组孔', name="纵移",default=0)
+    hole_angle: FloatProperty(description='每个孔绕自身中心旋转的角度，单位为度，阵列方向不变', name="旋转 °",default=0)
+    hole_w: FloatProperty(description='圆孔填直径，其他孔填轮廓宽度（mm），未计入切缝补偿', name="宽",min=0.01,default=6)
+    hole_h: FloatProperty(description='旋转前的孔高（mm），长圆孔两端按短边的一半倒圆', name="高",min=0.01,default=4)
+    hole_mark: FloatProperty(description='沉头加工参考圆直径（mm），需大于通孔直径。通过 SVG 或 DXF 的 MARK 输出', name="沉头直径",min=0.01,default=10)
+    hole_r: FloatProperty(description='矩形孔四角的内圆角半径（mm），不能大于短边的一半', name="圆角",min=0.01,default=1)
+    hole_nx: IntProperty(description='沿横向排列的孔数。螺母槽沿所选开口边排列，以整组中心定位', name="列数",min=1,max=64,default=1)
+    hole_ny: IntProperty(description='垂直方向的孔数，1 表示只生成一行', name="行数",min=1,max=64,default=1)
+    hole_dx: FloatProperty(description='相邻两列孔中心的距离（mm），螺母槽沿开口边测量。应预留足够材料', name="列距",min=0.01,default=12)
+    hole_dy: FloatProperty(description='相邻两行孔中心的距离（mm），只有一行时不生效', name="行距",min=0.01,default=12)
+    hole_points: StringProperty(description='以毫米输入轮廓点，逗号分隔 X 和 Y，分号分隔点。例如 -4,-3;4,-3;0,4。自动闭合', name="轮廓",default="-4,-3;4,-3;0,4")
     multi_sheet: BoolProperty(name="多张分材排版", default=False,
                               description="按材料名称与实际厚度分张，另起新板，板间隔 20 mm")
     use_sheet_size: BoolProperty(
@@ -5243,16 +5377,16 @@ class FLATFAB_PG_Settings(PropertyGroup):
         description="使用指定板材宽高与边距作为排版边界",
         default=False,
     )
-    sheet_width_mm: FloatProperty(
+    sheet_width_mm: FloatProperty(description='单张原材料的可用宽度（mm），多张排版统一使用此规格',
         name="板材宽度 (mm)", default=600.0, min=1.0, soft_max=5000.0, precision=1
     )
-    sheet_height_mm: FloatProperty(
+    sheet_height_mm: FloatProperty(description='单张原材料的可用高度（mm），混合板厚也使用同一板面规格',
         name="板材高度 (mm)", default=400.0, min=1.0, soft_max=5000.0, precision=1
     )
-    sheet_margin_mm: FloatProperty(
+    sheet_margin_mm: FloatProperty(description='零件与原材料边缘之间的预留距离（mm）',
         name="板材边距 (mm)", default=10.0, min=0.0, soft_max=100.0, precision=2
     )
-    sort_mode: EnumProperty(
+    sort_mode: EnumProperty(description='决定自动排版时各零件进入排版的先后次序',
         name="排版排序",
         items=(
             ("AREA_DESC", "面积大优先", "较大零件先排"),
@@ -5300,7 +5434,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
     )
 
     # Parametric joints
-    joint_type: EnumProperty(
+    joint_type: EnumProperty(description='按两块原板的接触方式选择连接，选中已有连接的原板可自动载入参数',
         name="连接类型",
         items=(
             ("EDGE_INSERT", "边插", "自动识别边贴面关系；边侧插齿，面侧插槽"),
@@ -5315,31 +5449,31 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ),
         default="EDGE_INSERT",
     )
-    joint_round_slots: BoolProperty(name="插槽圆角", default=False)
-    joint_radius_mm: FloatProperty(name="半径 (mm)", default=1.5, min=0.01)
+    joint_round_slots: BoolProperty(description='对插槽切割轮廓的拐角倒圆，更新连接后同步刀线', name="插槽圆角", default=False)
+    joint_radius_mm: FloatProperty(description='槽内圆角半径（mm），请按槽宽及配合要求设置', name="半径 (mm)", default=1.5, min=0.01)
     joint_lead_mm: FloatProperty(name="导入倒角 (mm)", min=0, default=0, precision=2,
                                  description="切去插齿自由端的两个角，0 关闭，保留齿根与槽宽")
-    pin_width: FloatProperty(name="腰宽",default=8,min=1)
-    pin_depth: FloatProperty(name="单侧深",default=9,min=1)
-    pin_gap: FloatProperty(name="单侧间隙",default=0.1,min=0)
-    rail_width: FloatProperty(name="插舌宽",default=14,min=1)
-    rail_travel: FloatProperty(name="总行程",default=20,min=0)
-    lock_stock: FloatProperty(name="锁片厚",default=3,min=0.1)
-    lock_height: FloatProperty(name="锁孔净高",default=5,min=1)
-    lock_length: FloatProperty(name="锁片长",default=24,min=2)
-    lock_taper: FloatProperty(name="高差",default=2,min=0.1)
-    lock_tip: FloatProperty(name="端部留边",default=3,min=0.1)
-    lock_head: FloatProperty(name="头部加高",default=3,min=0.1)
+    pin_width: FloatProperty(description='双燕尾插销中部最窄处宽度（mm），两端会加宽', name="腰宽",default=8,min=1)
+    pin_depth: FloatProperty(description='插销从共边向每块板伸入的深度（mm）', name="单侧深",default=9,min=1)
+    pin_gap: FloatProperty(description='每侧装配间隙（mm），两侧合计为此值的两倍', name="单侧间隙",default=0.1,min=0)
+    rail_width: FloatProperty(description='插舌沿接触边的宽度（mm），需给滑动或锁孔留出空间', name="插舌宽",default=14,min=1)
+    rail_travel: FloatProperty(description='从一端滑到另一端的总行程（mm），初始位置居中', name="总行程",default=20,min=0)
+    lock_stock: FloatProperty(description='独立锁片或直销使用的板厚（mm），决定插舌横孔宽度', name="锁片厚",default=3,min=0.1)
+    lock_height: FloatProperty(description='锁孔沿插舌伸出方向的净高（mm），不含两侧间隙', name="锁孔净高",default=5,min=1)
+    lock_length: FloatProperty(description='锁片或直销全长（mm），应足以穿过插舌并在两侧露出', name="锁片长",default=24,min=2)
+    lock_taper: FloatProperty(description='楔片两端的高度差（mm）。相同长度下差值越大，斜度越大', name="高差",default=2,min=0.1)
+    lock_tip: FloatProperty(description='横孔外沿至插舌末端保留的材料长度（mm）', name="端部留边",default=3,min=0.1)
+    lock_head: FloatProperty(description='直销挡头比销身多出的高度（mm），用于单侧限位', name="头部加高",default=3,min=0.1)
     joint_extension_mm: FloatProperty(name="插齿额外伸出 (mm)", default=0.0, description="负值内缩，正值伸出")
-    outline_radius_mm: FloatProperty(name="轮廓半径 (mm)", min=0.1, default=2, soft_max=10, precision=2)
-    bevel_mm: FloatProperty(name="板件倒角 (mm)", default=1.0, min=1.0, max=3.0)
+    outline_radius_mm: FloatProperty(description='板面外角半径（mm），会进入实际切割轮廓', name="轮廓半径 (mm)", min=0.1, default=2, soft_max=10, precision=2)
+    bevel_mm: FloatProperty(description='板厚方向的三维倒角，范围 1 至 3 mm。不会改变二维切割刀线', name="板件倒角 (mm)", default=1.0, min=1.0, max=3.0)
     joint_tolerance_mm: FloatProperty(
         name="单侧公差 (mm)", min=0.0, soft_max=5.0, precision=3,
         get=lambda self: self.get("joint_tolerance_mm", self.solidify_thickness_mm * 0.5),
         set=lambda self, value: self.__setitem__("joint_tolerance_mm", value),
         description="公差只放大插槽/插孔，不改变插齿",
     )
-    joint_fit_mm: FloatProperty(name="厚度单侧余量 (mm)", default=0, precision=3)
+    joint_fit_mm: FloatProperty(description='槽厚方向每侧的余量（mm），正值放松，负值收紧。关闭仅宽度公差后生效', name="厚度单侧余量 (mm)", default=0, precision=3)
     joint_tolerance_width_only: BoolProperty(
         name="仅宽度公差",
         default=True,
@@ -5354,10 +5488,10 @@ class FLATFAB_PG_Settings(PropertyGroup):
         name="贴合识别容差 (mm)", default=1.0, min=0.01, soft_max=10.0, precision=3,
         description="用于识别边插的边-面贴合、或两块共面板是否真正贴边",
     )
-    joint_angle_tolerance_deg: FloatProperty(
+    joint_angle_tolerance_deg: FloatProperty(description='判定两板接触角度时允许的误差，单位为度',
         name="角度识别容差 (°)", default=5.0, min=0.1, max=20.0, precision=2,
     )
-    joint_tooth_mode: EnumProperty(
+    joint_tooth_mode: EnumProperty(description='平均齿均匀分配，点齿指定宽度和边距，标记齿逐个设置位置',
         name="齿模式",
         items=(
             ("AVERAGE", "平均齿", "沿整条贴合边自动均匀分配锯齿"),
@@ -5366,12 +5500,12 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ),
         default="AVERAGE",
     )
-    joint_average_input: EnumProperty(
+    joint_average_input: EnumProperty(description='选择按齿数均分或按指定宽度计算插齿',
         name="平均齿输入",
         items=(("COUNT", "按齿数", "指定 A 齿数量"), ("WIDTH", "按目标齿宽", "按目标齿宽自动估算齿数并重新均分")),
         default="COUNT",
     )
-    joint_tooth_count: IntProperty(name="齿数", default=4, min=1, soft_max=50)
+    joint_tooth_count: IntProperty(description='接触边上的插齿数。边连接模式下表示齿对数', name="齿数", default=4, min=1, soft_max=50)
     joint_tooth_width_mm: FloatProperty(
         name="齿宽 (mm)", default=50.0, min=0.001, soft_max=500.0, precision=2,
     )
@@ -5380,7 +5514,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
         description="点齿模式下板边到最外侧点齿边缘的距离；不参与齿间均匀间隙计算，可设为 0",
     )
     joint_markers: CollectionProperty(type=FLATFAB_PG_JointMarker)
-    joint_cross_ratio: FloatProperty(name="分割比例 (%)", default=50, min=1, max=99)
+    joint_cross_ratio: FloatProperty(description='十字交叉处两块板开槽深度的分配比例，50 表示对半', name="分割比例 (%)", default=50, min=1, max=99)
     joint_cross_reverse: BoolProperty(
         name="反转半齿 / 进入方向", default=False,
         description="交换十字插两块板各自承担的槽段，并反转优先进入方向",
@@ -5389,10 +5523,10 @@ class FLATFAB_PG_Settings(PropertyGroup):
         name="反转贯穿方", default=False,
         description="贯穿默认自动选择较局部的板作为贯穿片；自动判断不符合装配意图时反转",
     )
-    joint_edge_depth_mm: FloatProperty(
+    joint_edge_depth_mm: FloatProperty(description='边连接的齿向对面板件嵌入的深度（mm）',
         name="连接齿深度 (mm)", default=10.0, min=0.001, soft_max=200.0, precision=2,
     )
-    joint_edge_wedge: BoolProperty(name="楔形 / 拼图齿", default=False)
+    joint_edge_wedge: BoolProperty(description='启用楔形齿，用宽度差形成咬合', name="楔形 / 拼图齿", default=False)
     joint_edge_wedge_ratio: FloatProperty(
         name="楔形扩张", default=0.20, min=0.0, max=0.45, subtype="FACTOR", precision=2,
         description="齿尖相对齿根的横向扩张比例",
@@ -5405,7 +5539,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
         name="总体长度 (mm)", default=30.0, min=0.002, soft_max=500.0, precision=2,
         description="沿公共边的根部长度与插舌长度之和",
     )
-    joint_h_count: IntProperty(name="h 扣数量", default=2, min=1, soft_max=50)
+    joint_h_count: IntProperty(description='沿两板公共边排列的扣舌数量', name="h 扣数量", default=2, min=1, soft_max=50)
     joint_h_reverse: BoolProperty(
         name="翻转扣插方向", default=False,
         description="交换两块板扣舌的伸出朝向，从而改变插入方向",
@@ -5427,13 +5561,13 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ("JOINTS","装配","参数化连接、干涉检查和连接记录"),
         ("LAYOUT","排版","板材规格、展平、锁组和重排"),
         ("OUTPUT","输出","加工图层、编号、刀线检查、UV 与导出")),default="PARTS")
-    record_search: StringProperty(name="查找板名、模式或编号",options={"TEXTEDIT_UPDATE","SKIP_SAVE"})
-    record_selected: BoolProperty(name="仅显示与选中原板相关的连接",options={"SKIP_SAVE"})
-    show_projection: BoolProperty(name="投影与识别")
-    show_rates: BoolProperty(name="加工单价")
-    ui_detection: BoolProperty(name="接触检测设置", default=False)
+    record_search: StringProperty(description='输入原板名称、连接模式或编号，筛选连接记录', name="查找板名、模式或编号",options={"TEXTEDIT_UPDATE","SKIP_SAVE"})
+    record_selected: BoolProperty(description='只列出与选中原板有关的连接，取消后恢复全部记录', name="仅显示与选中原板相关的连接",options={"SKIP_SAVE"})
+    show_projection: BoolProperty(description='展开板面识别、角度和面差容差设置', name="投影与识别")
+    show_rates: BoolProperty(description='设置估算 BOM 费用使用的材料、切割和刻线单价', name="加工单价")
+    ui_detection: BoolProperty(description='修改自动识别板面接触时使用的距离和角度容差', name="接触检测设置", default=False)
 
-    export_format: EnumProperty(
+    export_format: EnumProperty(description='SVG 和 DXF 支持分层加工。PDF 用于按实际尺寸输出页面',
         name="导出格式",
         items=(
             ("SVG", "SVG", "矢量切割文件，页面单位明确为 mm"),
@@ -5442,7 +5576,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ),
         default="SVG",
     )
-    export_scope: EnumProperty(
+    export_scope: EnumProperty(description='选择导出整个排版或仅选中的原板及其对应展平件',
         name="导出范围",
         items=(
             ("ALL", "全部展平结果", "导出输出 Collection 中的全部 FlatFab 零件"),
@@ -5450,7 +5584,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ),
         default="ALL",
     )
-    export_page_mode: EnumProperty(
+    export_page_mode: EnumProperty(description='按板材尺寸保留排版原点，按内容包围框则裁至零件范围并添加边距',
         name="页面尺寸",
         items=(
             ("CONTENT", "按内容包围框", "按实际轮廓自动生成最小页面并添加导出边距"),
@@ -5458,7 +5592,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
         ),
         default="SHEET",
     )
-    export_margin_mm: FloatProperty(
+    export_margin_mm: FloatProperty(description='内容包围框四周额外保留的空白（mm）',
         name="导出边距 (mm)", default=5.0, min=0.0, soft_max=100.0, precision=2
     )
     export_line_width_mm: FloatProperty(
@@ -5479,7 +5613,7 @@ class FLATFAB_PG_Settings(PropertyGroup):
         description="增加文字标签作为 ENGRAVE/文本信息；默认关闭以避免被误切",
         default=False,
     )
-    label_size_mm: FloatProperty(
+    label_size_mm: FloatProperty(description='导出时零件标签的文字高度（mm）',
         name="标签字号 (mm)", default=4.0, min=0.5, soft_max=30.0, precision=1
     )
 
@@ -6640,25 +6774,38 @@ class FLATFAB_PT_main(Panel):
 
     def draw_parts(self,context,settings):
         layout=self.layout
-        box=_section(layout,"stock","材料库","PRESET",note=settings.stock_name[:10])
+        box=_section(layout,"stock","材料库","PRESET",note=f"{len(settings.stock_presets)} 组")
         if box is not None:
+            box.operator("flatfab.stock_defaults",text="添加常用材料 · 12 组",icon="PRESET")
+            if settings.stock_presets:
+                box.prop_search(settings,"stock_pick",settings,"stock_presets",text="选用")
             row=box.row(align=True)
             row.prop(settings,"stock_name",text="名称")
-            row.operator("flatfab.stock",text="保存").action="SAVE"
-            if settings.stock_presets:
-                row=box.row(align=True)
-                row.prop_search(settings,"stock_name",settings,"stock_presets",text="")
-                row.operator("flatfab.stock",text="载入").action="LOAD"
+            exists=settings.stock_presets.get(settings.stock_name.strip()) is not None
+            row.operator("flatfab.stock",text="更新" if exists else "保存").action="SAVE"
+            if exists:
+                row.operator("flatfab.stock",text="",icon="FILE_REFRESH").action="LOAD"
                 row.operator("flatfab.stock",text="",icon="TRASH").action="REMOVE"
             box.prop(settings,"stock_color")
             _duo(box,settings,"nominal_mm","solidify_thickness_mm","标称","实测")
             _duo(box,settings,"kerf_mm","joint_fit_mm","切缝","单侧余量")
             _duo(box,settings,"joint_tolerance_width_only","stock_kerf","仅宽度","按板补偿")
             _duo(box,settings,"stock_rotate","stock_mirror")
-            box.operator("flatfab.set_stock",text="标记选中板件",icon="MATERIAL")
+            row=box.row(align=True)
+            row.operator("flatfab.set_stock",text="标记选中" if settings.stock_name.strip() else "清除标记")
+            row.operator("flatfab.match_stock",text="按板厚匹配")
+            if settings.stock_presets:
+                row=box.row(align=True)
+                row.prop(settings,"use_sheet_size",text="板材尺寸")
+                if settings.use_sheet_size:
+                    row.prop(settings,"multi_sheet",text="分张排版")
+                if not _multi(settings):
+                    box.label(text="混合板厚请启用分张排版",icon="INFO")
+                else:
+                    box.label(text="按材料、颜色、板厚分张",icon="INFO")
             row=box.row(align=True)
             row.operator("flatfab.stock_import",text="导入库",icon="IMPORT")
-            row.operator("flatfab.stock_export",text="导出库",icon="EXPORT")
+            row.operator("flatfab.stock_export",text=f"导出 {len(settings.stock_presets)} 组",icon="EXPORT")
             box.prop(settings,"show_rates",text="加工单价",emboss=False,icon="TRIA_DOWN" if settings.show_rates else "TRIA_RIGHT")
             if settings.show_rates:
                 _duo(box,settings,"stock_price","cut_price")
@@ -7107,6 +7254,7 @@ classes = (
     FLATFAB_PG_JointRecord,
     FLATFAB_PG_Stock,
     FLATFAB_PG_Settings,
+    FLATFAB_OT_stock_defaults,
     FLATFAB_OT_stock_export,
     FLATFAB_OT_stock_import,
     FLATFAB_OT_stock,
@@ -7130,6 +7278,7 @@ classes = (
     FLATFAB_OT_batch_export,
     FLATFAB_OT_bom,
     FLATFAB_OT_utilization,
+    FLATFAB_OT_match_stock,
     FLATFAB_OT_set_stock,
     FLATFAB_OT_repack,
     FLATFAB_OT_repack_preserve,
