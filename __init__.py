@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 10)
+ADDON_VERSION = (3, 0, 11)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -4240,7 +4240,7 @@ OUTLINE_ID = "ff_outline_id"
 
 
 HOLES = "ff_hole_sets"
-HOLE_FIELDS = ("hole_kind","hole_x","hole_y","hole_w","hole_h","hole_r","hole_angle",
+HOLE_FIELDS = ("hole_origin","nut_origin","hole_kind","hole_x","hole_y","hole_w","hole_h","hole_r","hole_angle",
                "hole_nx","hole_ny","hole_dx","hole_dy","hole_points","hole_mark","nut_edge","nut_spec","nut_width","nut_height","nut_depth","nut_bore")
 
 
@@ -4272,6 +4272,68 @@ def _hole_profile(q):
     if r > min(x,y):
         raise RuntimeError("圆角超过短边的一半")
     return [(pt.x,pt.y) for pt in _round_corners([Vector((a,b,0)) for a,b in rect],r)]
+
+
+_HOLE_GRID = (
+    (("TL","左上"),("TC","上中"),("TR","右上")),
+    (("CL","左中"),("CENTER","中心"),("CR","右中")),
+    (("BL","左下"),("BC","下中"),("BR","右下")),
+)
+
+
+def _hole_axes(obj, frame):
+    # Use the first two in-plane local axes in XYZ order. The dominant
+    # face normal may point either way even on two otherwise identical cubes.
+    n = frame["n"]
+    axes = [c.copy() for c in obj.matrix_world.to_3x3().col]
+    normal = max(range(3), key=lambda i: abs(axes[i].normalized().dot(n)))
+    axes.pop(normal)
+    x = (axes[0] - n * axes[0].dot(n)).normalized()
+    y = n.cross(x).normalized()
+    return x, y if y.dot(axes[1]) >= 0 else -y
+
+
+def _positioned_holes(obj, frame, q, bounds, base, scale):
+    nut = q["hole_kind"]=="NUT"
+    origin = q.get("nut_origin" if nut else "hole_origin","CENTER")
+    if q.get("legacy_center", "hole_origin" not in q):
+        yield from _hole_patterns(q,bounds)
+        return
+    x_axis,y_axis = _hole_axes(obj,frame)
+    u,v = frame["u"],frame["v"]
+    def project(x,y):
+        return (x*x_axis.dot(u)+y*y_axis.dot(u), x*x_axis.dot(v)+y*y_axis.dot(v))
+    local = dict(q)
+    if nut:
+        xs,ys = zip(*[((pt-base).dot(x_axis)/scale,(pt-base).dot(y_axis)/scale)
+                     for pt in frame["outer_world"]])
+        bounds = (max(xs)-min(xs),max(ys)-min(ys))
+        horizontal = q["nut_edge"] in "BT"
+        half = bounds[0 if horizontal else 1]/2
+        if origin=="START":
+            local["hole_x"] -= half
+        elif origin=="END":
+            local["hole_x"] = half-q["hole_x"]
+        elif origin=="CURSOR":
+            delta = obj.matrix_world @ Vector(q["cursor_local"]) - base
+            local["hole_x"] += delta.dot(x_axis if horizontal else y_axis)/scale
+    elif origin=="CURSOR":
+        delta = obj.matrix_world @ Vector(q["cursor_local"]) - base
+        local["hole_x"] += delta.dot(x_axis)/scale
+        local["hole_y"] += delta.dot(y_axis)/scale
+    elif origin!="CENTER":
+        xs,ys = zip(*[((pt-base).dot(x_axis)/scale,(pt-base).dot(y_axis)/scale)
+                       for pt in frame["outer_world"]])
+        for field,side,values in (("hole_x",origin[1],xs),("hole_y",origin[0],ys)):
+            if side in "LB":
+                local[field] += min(values)
+            elif side in "RT":
+                local[field] = max(values)-q[field]
+            else:
+                local[field] += (min(values)+max(values))/2
+    for points,mark in _hole_patterns(local,bounds):
+        yield [project(x,y) for x,y in points], ((*project(*mark[:2]),mark[2]) if mark else None)
+
 
 
 def _hole_patterns(q, bounds):
@@ -4341,8 +4403,10 @@ def _replace_holes(scene,obj,records):
     scale = mm_to_bu(scene,1)
     bounds = ((max(fx)-min(fx))/scale,(max(fy)-min(fy))/scale)
     verts,faces,marks,loops = [],[],[],[]
+    labels = []
+    inverse = obj.matrix_world.inverted_safe()
     for key,q in records.items():
-        for pts,mark in _hole_patterns(q,bounds):
+        for pts,mark in _positioned_holes(obj,frame,q,bounds,base,scale):
             if len(loops)>=256:
                 raise RuntimeError("单板最多 256 个孔")
             check = pts
@@ -4354,6 +4418,8 @@ def _replace_holes(scene,obj,records):
                 point = (cx+x*scale,cy+y*scale)
                 if not _frame_contains_2d(frame,point) or _frame_boundary_clearance_2d(frame,point)<scale*0.001:
                     raise RuntimeError(f"第 {key} 组孔超出板材或落在已有孔内")
+            x,y = _profile_center(pts)
+            labels.append((key,list(inverse @ (base+scale*(x*u+y*v)))))
             loops.append((str(len(loops)),[pts+[pts[0]]]))
             if mark:
                 x,y,r = mark
@@ -4374,6 +4440,7 @@ def _replace_holes(scene,obj,records):
             clear_joint_geometry(uid)
             raise
     _clear_plate_feature(obj,previous,"HOLES")
+    obj["ff_label_points"] = json.dumps(labels)
     obj[HOLES] = json.dumps(records)
     obj["ff_marks"] = json.dumps(marks)
     obj["ff_hole_id"] = uid if records else ""
@@ -4400,6 +4467,97 @@ def _mark_positions(scene,obj):
     return results
 
 
+_label_handle = None
+
+
+def _hole_label_points(scene, obj):
+    # Store positions in the original plate's coordinates, so copies and
+    # rigid transforms never need to recompute profiles during viewport draws.
+    if obj.get("ff_label_points"):
+        return [(key,obj.matrix_world @ Vector(pt)) for key,pt in json.loads(obj["ff_label_points"])]
+    records = _hole_records(obj)
+    if not records:
+        return []
+    # Compatibility with projects saved before viewport labels.
+    frame = joint_plate_frame(obj,scene,scene.flatfab_settings)
+    u,v = frame["u"],frame["v"]
+    xs,ys = zip(*frame["outer_2d"])
+    base = u*((max(xs)+min(xs))/2)+v*((max(ys)+min(ys))/2)+frame["n"]*frame["center_d"]
+    scale = mm_to_bu(scene,1)
+    bounds = ((max(xs)-min(xs))/scale,(max(ys)-min(ys))/scale)
+    return [(key,base+scale*(x*u+y*v)) for key,q in records.items()
+            for pts,_ in _positioned_holes(obj,frame,q,bounds,base,scale)
+            for x,y in [_profile_center(pts)]]
+
+
+def _profile_center(points):
+    xs,ys = zip(*points)
+    return (min(xs)+max(xs))/2,(min(ys)+max(ys))/2
+
+
+def _draw_plate_labels():
+    import blf
+    from bpy_extras.view3d_utils import location_3d_to_region_2d
+    ctx = bpy.context
+    p = getattr(ctx.scene,"flatfab_settings",None)
+    if not p or not (p.show_plate_names or p.show_hole_numbers):
+        return
+    if not ctx.region_data or not ctx.space_data.overlay.show_overlays:
+        return
+    scale = ctx.preferences.system.ui_scale
+    region = ctx.region
+    used = []
+    def draw(point, text, color, offset):
+        xy = location_3d_to_region_2d(region,ctx.region_data,point)
+        if xy is None or not (0<=xy.x<=region.width and 0<=xy.y<=region.height):
+            return
+        width,height = blf.dimensions(0,text)
+        x = max(2,min(region.width-width-2,xy.x-width/2))
+        y = min(region.height-height-2,xy.y+offset*scale)
+        for _ in range(6):
+            if not any(x<r and x+width>l and y<t and y+height>b for l,b,r,t in used):
+                break
+            y -= 17*scale
+        used.append((x-2,y-2,x+width+2,y+height+2))
+        blf.color(0,*color,1)
+        blf.position(0,x,y,0)
+        blf.draw(0,text)
+    blf.size(0,14*scale)
+    blf.enable(0,blf.SHADOW)
+    blf.shadow(0,3,0,0,0,1)
+    blf.shadow_offset(0,1,-1)
+    try:
+        if p.show_hole_numbers:
+            for obj in _selected_plates(ctx):
+                if not obj.get("ff_hole_id"):
+                    continue
+                try:
+                    points = _hole_label_points(ctx.scene,obj)
+                except (RuntimeError,ValueError,KeyError):
+                    continue
+                for key,pt in points:
+                    color = (.33,1,.55) if key==str(p.hole_group) else (1,.86,.34)
+                    draw(pt,"#"+key,color,7)
+        if p.show_plate_names:
+            for obj in ctx.visible_objects:
+                if obj.type!="MESH" or obj.get(JOINT_HELPER_TAG) or obj.get(SHEET_TAG):
+                    continue
+                flat = obj.get(GENERATED_TAG)
+                if not flat and not obj.data.polygons:
+                    continue
+                center = obj.matrix_world @ ((Vector(obj.bound_box[0])+Vector(obj.bound_box[6]))*.5)
+                screen_center = location_3d_to_region_2d(region,ctx.region_data,center)
+                if screen_center is None:
+                    continue
+                corners = [location_3d_to_region_2d(region,ctx.region_data,obj.matrix_world @ Vector(v))
+                           for v in obj.bound_box]
+                top = max((pt.y for pt in corners if pt is not None),default=screen_center.y)
+                draw(center,_source_name(obj) if flat else obj.name,(.85,.95,1),(top-screen_center.y)/scale+6)
+    finally:
+        blf.disable(0,blf.SHADOW)
+
+
+
 class FLATFAB_OT_holes(Operator):
     bl_idname = "flatfab.holes"
     bl_label = "参数化开孔"
@@ -4407,11 +4565,14 @@ class FLATFAB_OT_holes(Operator):
     @classmethod
     def description(cls,context,properties):
         return {"APPLY":"按当前编号在选中原板生成或替换孔组，已有排版请同步工程",
+                "NEW":"自动选择当前板的第一个空编号，保留面板参数，调整位置后再点新增孔组",
+                "PICK":"用当前 3D 游标在板面上的投影替换已保存的基准，同时应用当前孔组参数",
                 "LOAD":"按孔组编号读回选中原板的孔型、尺寸和阵列参数",
                 "DELETE":"删除选中原板上的当前孔组，其他孔组保持不变"}[properties.action]
 
     bl_options = {"UNDO"}
-    action: EnumProperty(items=(("APPLY","生成或更新",""),("LOAD","载入",""),("DELETE","移除","")))
+    action: EnumProperty(items=(("APPLY","生成或更新",""),("LOAD","载入",""),("DELETE","移除",""),("PICK","重新取点",""),("NEW","新增编号","")))
+    group_id: IntProperty(default=0,options={"SKIP_SAVE"})
 
     def execute(self,context):
         scene = context.scene
@@ -4423,18 +4584,41 @@ class FLATFAB_OT_holes(Operator):
         obj = selected[0]
         context.view_layer.update()
         sets = _hole_records(obj)
-        key = str(p.hole_group)
+        if self.action=="NEW":
+            p.hole_group = next(i for i in range(1,len(sets)+2) if str(i) not in sets)
+            return {"FINISHED"}
+        key = str(self.group_id or p.hole_group)
         if self.action!="APPLY" and key not in sets:
             self.report({"WARNING"},"该编号没有孔组")
             return {"CANCELLED"}
         if self.action=="LOAD":
-            for k,value in sets[key].items():
-                setattr(p,k,value)
+            p.hole_group = int(key)
+            p.nut_origin = sets[key].get("nut_origin","CENTER")
+            p.hole_origin = sets[key].get("hole_origin","CENTER")
+            for k in HOLE_FIELDS:
+                if k in sets[key]:
+                    setattr(p,k,sets[key][k])
             return {"FINISHED"}
         if self.action=="DELETE":
             del sets[key]
         else:
-            sets[key] = {k:getattr(p,k) for k in HOLE_FIELDS}
+            old = sets.get(key)
+            record = {k:getattr(p,k) for k in HOLE_FIELDS}
+            origin = p.nut_origin if p.hole_kind=="NUT" else p.hole_origin
+            if origin=="CURSOR":
+                point = old.get("cursor_local") if old and self.action!="PICK" else None
+                if point is None:
+                    try:
+                        frame = joint_plate_frame(obj,scene,p)
+                    except RuntimeError as exc:
+                        self.report({"ERROR"},str(exc))
+                        return {"CANCELLED"}
+                    projected = _project_point_to_plane(scene.cursor.location,frame["n"],frame["center_d"])
+                    point = list(obj.matrix_world.inverted_safe() @ projected)
+                record["cursor_local"] = point
+            elif origin=="CENTER" and old and old.get("legacy_center", "hole_origin" not in old):
+                record["legacy_center"] = True
+            sets[key] = record
         try:
             count = _replace_holes(scene,obj,sets)
         except Exception as exc:
@@ -5647,6 +5831,9 @@ class FLATFAB_PG_Settings(PropertyGroup):
     inner_width: FloatProperty(description='内孔的输出线宽（mm），不改变切缝补偿', name="内孔线宽",default=0.1,min=0.001,precision=3)
     inner_aci: IntProperty(description='内孔的 DXF 颜色索引，范围 1 至 255', name="内孔色号",min=1,max=255,default=5)
     outer_aci: IntProperty(description='外框的 DXF 颜色索引，范围 1 至 255', name="外框色号",min=1,max=255,default=1)
+    nut_origin: EnumProperty(name="沿边基准",description="从开口边两端向内量距、从边中心偏移，或按游标沿边投影定位",
+        items=(("START","起点","左端或下端"),("CENTER","中点","从开口边中点偏移"),
+               ("END","终点","右端或上端"),("CURSOR","游标","取游标沿开口边的投影")),default="CENTER")
     nut_edge: EnumProperty(description='选择螺丝从哪条直边进入，方向按板件局部投影判断。横移沿选定边计算', name="开口边",items=[(k,n,"") for k,n in zip("BTRL","下上右左")])
     nut_spec: EnumProperty(description='M3、M4、M5 提供起始尺寸，选择手动可按实物调整螺母宽、厚和螺丝通道宽', name="规格",items=[(k,k,"") for k in ("M3","M4","M5","手动")])
     nut_width: FloatProperty(description='螺母对边宽加装配间隙（mm），决定横向卡槽宽度，必须大于螺丝孔径', name="螺母宽",default=5.7,min=.1)
@@ -5656,8 +5843,14 @@ class FLATFAB_PG_Settings(PropertyGroup):
     hole_group: IntProperty(description='同一原板内的孔组编号。相同编号更新，换新编号可保留已有孔组', name="孔组",min=1,default=1)
     hole_kind: EnumProperty(description='选择通孔、沉头标记或 T 型螺母槽。沉头仅附加 SVG 与 DXF 参考圆，需另行加工', name="孔型",items=(("CIRCLE","圆孔",""),("RECT","矩形",""),("ROUND","圆角矩形",""),
                     ("SLOT","长圆孔",""),("SINK","沉头标记","通孔加 SVG/DXF 沉头标记"),("CUSTOM","自定义",""),("NUT","T 型螺母槽","")))
-    hole_x: FloatProperty(description='相对板面中心的水平偏移（mm）。T 型螺母槽沿开口边移动，0 表示居中', name="横移",default=0)
-    hole_y: FloatProperty(description='相对板面中心的垂直偏移（mm），移动整组孔', name="纵移",default=0)
+    show_plate_names: BoolProperty(name="板名",description="在可见网格及展平件上显示原板名称，不写入切割文件",default=False)
+    show_hole_numbers: BoolProperty(name="孔号",description="显示选中原板的孔组编号，当前组为绿色，阵列共用编号，不写入切割文件",default=False)
+    hole_origin: EnumProperty(name="定位基准",description="按板面局部方向从角、边中点、中心或游标投影定位整组孔",default="CENTER",
+        items=[(key,label,"以板面外轮廓包围框的"+label+"为基准，边距正值朝板内，阵列按整组中心定位")
+               for row in _HOLE_GRID for key,label in row]+[
+               ("CURSOR","3D 游标","将游标投影到板面并保存基准，更新时保留原点，可重新取点")])
+    hole_x: FloatProperty(description='孔组中心到所选侧边的距离或水平偏移（mm），边距正值朝板内。螺母槽沿开口边移动', name="横移",default=0)
+    hole_y: FloatProperty(description='孔组中心到所选上下边的距离或垂直偏移（mm），边距正值朝板内', name="纵移",default=0)
     hole_angle: FloatProperty(description='每个孔绕自身中心旋转的角度，单位为度，阵列方向不变', name="旋转 °",default=0)
     hole_w: FloatProperty(description='圆孔填直径，其他孔填轮廓宽度（mm），未计入切缝补偿', name="宽",min=0.01,default=6)
     hole_h: FloatProperty(description='旋转前的孔高（mm），长圆孔两端按短边的一半倒圆', name="高",min=0.01,default=4)
@@ -7120,6 +7313,9 @@ class FLATFAB_PT_main(Panel):
         count=sum(bool(o.get(GENERATED_TAG)) and not o.get(SHEET_TAG) for o in context.selected_objects)
         selection=f"选中 {count} 件" if count and not selected else f"原板 {len(selected)}"
         row.label(text=f"{selection}  ·  连接 {len(scene.flatfab_joints)}  ·  展平 {len(flats)}",icon="MESH_CUBE")
+        row=layout.row(align=True)
+        row.prop(settings,"show_plate_names",toggle=True,icon="FONT_DATA")
+        row.prop(settings,"show_hole_numbers",toggle=True,icon="MESH_CIRCLE")
         if context.mode!="OBJECT":
             layout.label(text="编辑板件请切回物体模式",icon="INFO")
         if single or settings.workflow=="PARTS":
@@ -7173,16 +7369,34 @@ class FLATFAB_PT_main(Panel):
 
         box=_section(layout,"holes","孔组与螺母槽","MESH_CIRCLE")
         if box is not None:
-            row = box.row(align=True)
+            plates = _selected_plates(context)
+            records = _hole_records(plates[0]) if len(plates)==1 else {}
+            old = records.get(str(settings.hole_group))
+            if records:
+                grid=box.grid_flow(row_major=True,columns=3 if len(records)<=9 else 5,even_columns=True,align=True)
+                for key in sorted(records,key=int):
+                    pick=grid.operator("flatfab.holes",text="#"+key,depress=int(key)==settings.hole_group)
+                    pick.action="LOAD"
+                    pick.group_id=int(key)
+            row=box.row(align=True)
             row.prop(settings,"hole_group")
+            row.operator("flatfab.holes",text="",icon="ADD").action="NEW"
             row.operator("flatfab.holes",text="载入").action="LOAD"
             row.operator("flatfab.holes",text="",icon="TRASH").action="DELETE"
+            if old and old.get("legacy_center","hole_origin" not in old) and settings.hole_origin=="CENTER" and settings.hole_kind!="NUT":
+                box.label(text="沿用旧版中心坐标",icon="INFO")
             box.prop(settings,"hole_kind",text="")
             if settings.hole_kind=="NUT":
-                for a,b in [("nut_edge","nut_spec"),("nut_depth","hole_x"),("hole_nx","hole_dx")]:
-                    row=box.row(align=True)
-                    row.prop(settings,a)
-                    row.prop(settings,b)
+                _duo(box,settings,"nut_edge","nut_spec")
+                start,end = ("左端","右端") if settings.nut_edge in "BT" else ("下端","上端")
+                row=box.row(align=True)
+                for value,label in (("START",start),("CENTER","中点"),("END",end),("CURSOR","游标")):
+                    row.prop_enum(settings,"nut_origin",value,text=label)
+                if settings.nut_origin=="CURSOR" and old and "cursor_local" in old:
+                    box.operator("flatfab.holes",text="重新取点并更新").action="PICK"
+                distance={"START":"距"+start[0],"END":"距"+end[0]}.get(settings.nut_origin,"沿边")
+                _duo(box,settings,"nut_depth","hole_x","槽深",distance)
+                _duo(box,settings,"hole_nx","hole_dx")
                 if settings.nut_spec=="手动":
                     for field in ("nut_width","nut_height","nut_bore"):
                         box.prop(settings,field)
@@ -7199,12 +7413,28 @@ class FLATFAB_PT_main(Panel):
                         box.prop(settings,"hole_mark")
                     if settings.hole_kind=="ROUND":
                         box.prop(settings,"hole_r")
-                for x,y in [("hole_x","hole_y"),("hole_nx","hole_ny"),("hole_dx","hole_dy")]:
+                grid=box.column(align=True)
+                for line in _HOLE_GRID:
+                    row=grid.row(align=True)
+                    for value,label in line:
+                        row.prop_enum(settings,"hole_origin",value,text=label)
+                origin=settings.hole_origin
+                row=grid.row(align=True)
+                row.prop_enum(settings,"hole_origin","CURSOR",text="3D 游标",icon="PIVOT_CURSOR")
+                if origin=="CURSOR" and old and "cursor_local" in old:
+                    row.operator("flatfab.holes",text="重新取点并更新").action="PICK"
+                row=box.row(align=True)
+                row.prop(settings,"hole_x",text={"L":"距左","R":"距右"}.get(origin[1],"横移") if len(origin)==2 else "横移")
+                row.prop(settings,"hole_y",text={"B":"距下","T":"距上"}.get(origin[0],"纵移") if len(origin)==2 else "纵移")
+                for x,y in [("hole_nx","hole_ny"),("hole_dx","hole_dy")]:
                     row=box.row(align=True)
                     row.prop(settings,x)
                     row.prop(settings,y)
                 box.prop(settings,"hole_angle")
-            _primary(box, "flatfab.holes", "生成 / 更新孔组", "hole").action="APPLY"
+            action=box.row()
+            action.enabled=len(plates)==1
+            label="更新孔组" if old else "新增孔组"
+            _primary(action, "flatfab.holes", label if action.enabled else "请选择一块原板", "refresh" if old else "hole").action="APPLY"
 
 
     def draw_material_tools(self,settings):
@@ -7689,6 +7919,7 @@ classes = (
 
 
 def register():
+    global _label_handle
     for cls in classes:
         bpy.utils.register_class(cls)
 
@@ -7699,13 +7930,17 @@ def register():
     if hasattr(bpy.data, "scenes"):
         _bind_legacy(None)
     if not bpy.app.background:
+        _label_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_plate_labels,(), "WINDOW","POST_PIXEL")
         _init_action_icon()
         bpy.app.handlers.load_post.append(_reset_selection)
         bpy.app.timers.register(_watch_selection, first_interval=0.1, persistent=True)
 
 
 def unregister():
-    global _action_icons
+    global _action_icons, _label_handle
+    if _label_handle is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_label_handle,"WINDOW")
+        _label_handle = None
     if _action_icons is not None:
         from bpy.utils import previews
         previews.remove(_action_icons)

@@ -844,3 +844,118 @@ assert frame_bounds()==(335,-30,595,70)
 assert f.preflight()=={'FINISHED'}
 assert f.update_uv()=={'FINISHED'}
 print("SIDE LAYOUT PASS")
+
+s=bpy.data.scenes.new("Plate references")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+s=bpy.context.scene
+p=s.flatfab_settings
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete()
+a=plate('左侧板',(100,80,3),(0,0,0))
+p.show_plate_names=p.show_hole_numbers=True
+p.hole_kind='CIRCLE'
+p.hole_w=6
+p.hole_nx=p.hole_ny=1
+for line in m._HOLE_GRID:
+ for value,label in line:
+  assert f.holes(action='NEW')=={'FINISHED'}
+  p.hole_origin=value
+  p.hole_x=12 if value!='CENTER' and value[1]!='C' else 0
+  p.hole_y=10 if value[0]!='C' else 0
+  assert f.holes()=={'FINISHED'}
+assert f.holes(action='LOAD',group_id=3)=={'FINISHED'}
+assert p.hole_origin=='TR' and p.hole_group==3
+p.hole_x=17
+assert f.holes()=={'FINISHED'}
+def positions(o):
+ return {k:tuple(round(i,3) for i in (o.matrix_world.inverted()@pt)) for k,pt in m._hole_label_points(s,o)}
+expected={str(i+1):(x,y,0) for i,(x,y) in enumerate(( (x,y) for y in (30,0,-30) for x in (-38,0,38)))}
+expected['3']=(33,30,0)
+assert positions(a)==expected,positions(a)
+print('NINE PASS')
+from mathutils import Vector
+a.rotation_euler=(.45,.32,.57)
+a.location=(80,110,230)
+bpy.context.view_layer.update()
+p.hole_origin='CURSOR'
+p.hole_x=p.hole_y=0
+s.cursor.location=a.matrix_world @ Vector((18,15,40))
+assert f.holes()=={'FINISHED'}
+assert positions(a)['3']==(18,15,0),positions(a)
+s.cursor.location=a.matrix_world @ Vector((15,-15,-12))
+p.hole_w=5
+assert f.holes()=={'FINISHED'}
+assert positions(a)['3']==(18,15,0)
+assert f.holes(action='PICK')=={'FINISHED'}
+assert positions(a)['3']==(15,-15,0)
+assert f.holes(action='LOAD',group_id=1)=={'FINISHED'}
+assert p.hole_origin=='TL'
+assert f.holes(action='DELETE')=={'FINISHED'}
+assert f.holes(action='NEW')=={'FINISHED'} and p.hole_group==1
+assert f.holes()=={'FINISHED'}
+assert positions(a)['3']==(15,-15,0)
+p.output_collection='Refs'
+p.export_page_mode='CONTENT'
+assert f.flatten_selected()=={'FINISHED'}
+flat,=m.generated_objects(bpy.data.collections[p.output_collection])
+a.name='Renamed'
+assert m._source_name(flat)==a.name and m._source(flat)==a
+assert len(m.edge_chains_from_mesh(flat,s))==10
+assert f.preflight()=={'FINISHED'}
+bpy.ops.object.select_all(action='DESELECT')
+a.select_set(True)
+bpy.context.view_layer.objects.active=a
+bpy.ops.object.duplicate(linked=False)
+copy=bpy.context.object
+copy.location.x+=400
+bpy.context.view_layer.update()
+m._sync_selection(bpy.context)
+assert positions(copy)==positions(a)
+assert f.holes(action='LOAD',group_id=3)=={'FINISHED'}
+p.hole_nx=2
+assert f.holes()=={'FINISHED'}
+assert len(m._hole_label_points(s,copy))==10 and len(m._hole_label_points(s,a))==9
+legacy=m._hole_records(a)['1']
+legacy.pop('hole_origin')
+legacy['hole_x']=12
+legacy['hole_y']=9
+m._replace_holes(s,copy,{'1':legacy})
+saved=positions(copy)
+assert f.holes(action='LOAD',group_id=1)=={'FINISHED'}
+assert p.hole_origin=='CENTER' and f.holes()=={'FINISHED'}
+assert positions(copy)==saved
+print('HOLE REFERENCE AND LABELS PASS')
+
+s=bpy.data.scenes.new("All hole types")
+bpy.context.window.scene=s
+s.unit_settings.scale_length=.001
+p=s.flatfab_settings
+a=plate("Reference",(100,80,3),(0,0,0))
+s.cursor.location=(8,7,30)
+for kind in ('CIRCLE','RECT','ROUND','SLOT','SINK','CUSTOM'):
+ p.hole_kind=kind
+ for origin in [key for row in m._HOLE_GRID for key,_ in row]+['CURSOR']:
+  p.hole_origin=origin
+  p.hole_x=p.hole_y=12
+  assert f.holes()=={'FINISHED'}
+  assert f.holes(action='LOAD',group_id=1)=={'FINISHED'}
+  assert p.hole_origin==origin and len(m._hole_records(a))==1
+  assert m._holes_ready(s,a)
+  assert volume(a)<24000
+ print(kind,'ORIGINS PASS')
+p.hole_kind='NUT'
+for edge in 'BTRL':
+ p.nut_edge=edge
+ for origin in ('START','END','CENTER','CURSOR'):
+  p.nut_origin=origin
+  p.hole_x=10
+  assert f.holes()=={'FINISHED'}
+  assert f.holes(action='LOAD',group_id=1)=={'FINISHED'}
+  assert p.nut_origin==origin
+  xy=positions(a)['1']
+  axis=int(edge in 'LR')
+  expected={'START':(-40,-30),'END':(40,30),'CENTER':(10,10),'CURSOR':(18,17)}[origin][axis]
+  assert abs(xy[axis]-expected)<.001,(edge,origin,xy)
+  assert volume(a)<24000
+print('NUT ORIGINS PASS')
