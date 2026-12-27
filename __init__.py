@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 3)
+ADDON_VERSION = (3, 0, 4)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -976,10 +976,12 @@ def _perpendicular_edge_contact(frame_a, frame_b, scene, settings):
             if db.length <= 1.0e-10 or abs(d.dot(db.normalized())) < parallel_limit:
                 continue
 
-            # Distance between the two parallel supporting lines.
-            delta = b0 - a0
-            lateral = delta - d * delta.dot(d)
-            gap = lateral.length
+            # Match the actual thickness intervals, not just the source
+            # faces. A solid mesh may expose the opposite face of a corner.
+            gaps=[]
+            for edge,other in ((a0,frame_b),(b0,frame_a)):
+                gaps.append(max(0.0,abs(edge.dot(other["n"])-other["center_d"])-other["thickness"]/2))
+            gap=max(gaps)
             if gap > tol:
                 continue
             at = sorted((a0.dot(d), a1.dot(d)))
@@ -990,9 +992,9 @@ def _perpendicular_edge_contact(frame_a, frame_b, scene, settings):
             line_mid = (a0 + b0) * 0.5
             start = line_mid + d * (lo - line_mid.dot(d))
             end = line_mid + d * (hi - line_mid.dot(d))
-            score = (gap, -(hi - lo))
+            score = (round(bu_to_mm(scene,gap),4), -(hi - lo))
             if best is None or score < best["score"]:
-                best = {"score": score, "gap": gap, "start": start, "end": end,
+                best = {"score": score, "gap": gap, "start": start, "end": end, "edge_a":a0, "edge_b":b0,
                         "direction": d if (end - start).dot(d) >= 0.0 else -d}
 
     if best is None:
@@ -1597,7 +1599,7 @@ def _h_clasp_polygon(junction, direction, outward, root_length, tongue_length, w
             tongue_end + o * width,
             root_start + o * width,
         ]
-    return [
+    result = [
         root_start - o * eps,
         root_end - o * eps,
         root_end + o * inner,
@@ -1610,10 +1612,15 @@ def _h_clasp_polygon(junction, direction, outward, root_length, tongue_length, w
     ]
 
 
+    # At the maximum chamfer the two tip vertices coincide.
+    return [pt for i,pt in enumerate(result) if (pt-result[i-1]).length>1e-9]
+
+
+
 def _generate_h_clasp(scene, settings, record, params, a, b, fa, fb):
     contact = _perpendicular_edge_contact(fa, fb, scene, settings)
     d = contact["direction"].normalized()
-    start, end = contact["start"], contact["end"]
+    start, end = contact["start"].copy(), contact["end"]
     available = (end - start).length
     count = max(1, int(params.get("h_count", 2)))
     tongue = mm_to_bu(scene, max(0.001, float(params.get("h_tongue_length_mm", 10.0))))
@@ -1634,6 +1641,30 @@ def _generate_h_clasp(scene, settings, record, params, a, b, fa, fb):
     chamfer = mm_to_bu(scene, max(0.0, float(params.get("h_chamfer_mm", 1.0))))
     eps = _joint_epsilon(scene)
     created = 0
+    if abs(fa["n"].dot(fb["n"]))>1e-5 or abs(d.dot(fb["n"]))>1e-5:
+        raise RuntimeError("H 扣插需要直角贴合，请将板面调至 90°")
+    # Seat both root lines at the near face of the opposite plate.
+    # Cut back the part of an inward solidification occupying the joint.
+    mid=(start+end)/2
+    for obj,frame,other,key in ((a,fa,fb,"a"),(b,fb,fa,"b")):
+        out=contact["out_"+key]
+        edge=contact["edge_"+key]
+        dot=out.dot(other["n"])
+        if abs(dot)<.99999:
+            raise RuntimeError("H 扣插公共边方向无效")
+        shift=(other["center_d"]-edge.dot(other["n"]))/dot-other["thickness"]/2
+        if shift>eps:
+            raise RuntimeError(f"{obj.name} 与对面板有间隙，请先贴合")
+        origin=edge+out*shift
+        junction_axis=origin.dot(out)
+        start+=out*(junction_axis-start.dot(out))
+        if shift < -eps*.01:
+            center=_project_point_to_plane(mid,frame["n"],frame["center_d"])
+            center+=out*(junction_axis-center.dot(out)+(eps-shift)/2)
+            cutter=_make_box_helper(scene,record.joint_id,obj,"DIFFERENCE","FF_H_Seat",
+                                    center,d,out,frame["n"],(available+2*eps,eps-shift,frame["thickness"]+4*eps))
+            _add_joint_boolean(obj,cutter,record.joint_id,"DIFFERENCE","H_SEAT")
+            created+=1
     for i in range(count):
         junction_t = gap * (i + 1) + footprint_half * (2 * i + 1)
         junction = start + d * junction_t
@@ -1850,6 +1881,8 @@ def _require_current_joint(scene, r):
         raise RuntimeError("缺少连接配件，请重算连接")
     if r.joint_type in EXTRA_MODES and r.insert.get("ff_bound")!=_bound_state(r.insert):
         raise RuntimeError(f"{r.insert.name} 配件几何或位置已变，请重算连接")
+    if r.joint_type=="H_CLASP" and r.h_geometry_version<1:
+        raise RuntimeError("旧版 H 扣插请先同步工程，以校正实体化方向")
     if not _joint_matches(r, a, b, scene):
         raise RuntimeError(f"{r.name} 板形、板厚或相对位置已变，请重算连接")
     count = sum(1 for o in (a, b) for m in o.modifiers
@@ -2158,6 +2191,8 @@ def _update_insert(r,staged):
 
 
 def _commit_joint(record, staged):
+    if staged.joint_type=="H_CLASP":
+        record.h_geometry_version=1
     if staged.joint_type in EXTRA_MODES:
         _update_insert(record,staged)
     if record.joint_id:
@@ -3932,6 +3967,61 @@ def export_pdf(filepath, settings, object_data, page):
 # -----------------------------------------------------------------------------
 
 
+class FLATFAB_OT_initialize(Operator):
+    bl_idname="flatfab.initialize"
+    bl_label="初始化场景"
+    bl_description="切换到公制厘米并添加一块 10 × 10 cm、厚 3 mm 的可编辑平板。保留已有对象和工程比例，重复点击会新增板件"
+    bl_options={"REGISTER","UNDO"}
+
+    @classmethod
+    def poll(cls,context):
+        return context.mode=="OBJECT"
+
+    def execute(self,context):
+        scene=context.scene
+        p=scene.flatfab_settings
+        units=scene.unit_settings
+        units.system="METRIC"
+        meshes=[o for o in scene.objects if o.type=="MESH"]
+        if not meshes:
+            units.scale_length=.01
+        units.length_unit="CENTIMETERS"
+        half=mm_to_bu(scene,50)
+        thickness=mm_to_bu(scene,3)
+        center=scene.cursor.location.copy()
+        # Start at the cursor. Leave a small gap if an existing mesh occupies it.
+        boxes=[]
+        for obj in meshes:
+            if obj.get(JOINT_HELPER_TAG) or not obj.visible_get():
+                continue
+            axes=list(zip(*(obj.matrix_world @ Vector(corner) for corner in obj.bound_box)))
+            x,y,z=axes
+            if min(z)<=center.z+thickness and max(z)>=center.z and min(y)<=center.y+half and max(y)>=center.y-half:
+                boxes.append((min(x),max(x)))
+        for left,right in sorted(boxes):
+            if center.x+half>=left and center.x-half<=right:
+                center.x=right+half+mm_to_bu(scene,10)
+        mesh=bpy.data.meshes.new("板件 100 × 100 mm")
+        mesh.from_pydata([(-half,-half,0),(half,-half,0),(half,half,0),(-half,half,0)],[],[(0,1,2,3)])
+        mesh.update()
+        board=bpy.data.objects.new("板件 100 × 100 × 3 mm",mesh)
+        scene.collection.objects.link(board)
+        board.location=center
+        mod=board.modifiers.new("FlatFab Solidify","SOLIDIFY")
+        mod.thickness=thickness
+        mod.offset=1
+        p.solidify_thickness_mm=3
+        p.solidify_offset="POSITIVE"
+        bpy.ops.object.select_all(action="DESELECT")
+        board.select_set(True)
+        context.view_layer.objects.active=board
+        context.view_layer.update()
+        scene.flatfab_last_result="已设置厘米，新增 10 × 10 cm 板件，厚 3 mm"
+        self.report({"INFO"},scene.flatfab_last_result)
+        return {"FINISHED"}
+
+
+
 class FLATFAB_OT_set_scene_unit(Operator):
     bl_idname = "flatfab.set_scene_unit"
     bl_label = "设置板材单位"
@@ -4486,6 +4576,7 @@ class FLATFAB_PG_JointRecord(PropertyGroup):
     joint_state: StringProperty()
     helper_count: IntProperty()
     pair_number: IntProperty(default=0)
+    h_geometry_version: IntProperty(default=0)
     joint_id: StringProperty(name="连接 ID")
     name: StringProperty(name="连接名称")
     insert: PointerProperty(type=bpy.types.Object)
@@ -4554,6 +4645,7 @@ class FLATFAB_OT_create_joint(Operator):
             self.report({"ERROR"}, "请选择恰好两个原始板件 Mesh")
             return {"CANCELLED"}
 
+        _separate_copies(context,selected)
         # Stable initial order only; role-aware generators can rewrite the
         # record after geometric detection.  Active-object order is irrelevant.
         a, b = sorted(selected, key=lambda obj: obj.name.casefold())
@@ -4588,6 +4680,7 @@ class FLATFAB_OT_create_edge_insert_batch(Operator):
             self.report({"ERROR"}, "请至少选择两个原始板件 Mesh")
             return {"CANCELLED"}
 
+        _separate_copies(context,selected)
         updated = 0
         params_json = json.dumps(joint_params_from_settings(settings), ensure_ascii=False)
         created = 0
@@ -4632,6 +4725,7 @@ class FLATFAB_OT_regenerate_joint(Operator):
     joint_id: StringProperty()
 
     def execute(self, context):
+        _separate_copies(context,context.scene.objects)
         record = _find_joint_record(context.scene, self.joint_id)
         if record is None:
             self.report({"ERROR"}, "找不到连接记录")
@@ -4652,6 +4746,7 @@ class FLATFAB_OT_regenerate_all_joints(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
+        _separate_copies(context,context.scene.objects)
         ok, failed = 0, []
         for record in context.scene.flatfab_joints:
             try:
@@ -4801,6 +4896,83 @@ def _pair_records(scene, names):
     return [r for r in scene.flatfab_joints if set(_names(r)) == names]
 
 
+def _separate_copies(context, objects):
+    """Detach inherited FlatFab operands without touching user modifiers or mesh links."""
+    scene=context.scene
+    copies={}
+    changed=[]
+    for obj in list(objects):
+        if obj.type!="MESH" or obj.library or obj.get(GENERATED_TAG) or obj.get(JOINT_HELPER_TAG):
+            continue
+        foreign=[mod for mod in obj.modifiers if mod.type=="BOOLEAN" and mod.object
+                 and mod.object.get(JOINT_HELPER_TAG) and mod.object.parent and mod.object.parent!=obj
+                 and mod.name.startswith(JOINT_MOD_PREFIX)]
+        if not foreign:
+            continue
+        # A damaged operand on a registered endpoint must instead be repaired by sync.
+        own={r.joint_id for r in scene.flatfab_joints if obj in _ends(r)}
+        for mod in foreign:
+            original=mod.object
+            uid=original.get(JOINT_ID_TAG)
+            if not uid or uid in own:
+                continue
+            owner=original.parent
+            if obj not in changed:
+                changed.append(obj)
+            if uid in (obj.get("ff_hole_id"),obj.get(OUTLINE_ID)):
+                # Local features keep their shape and position in plate coordinates.
+                outline=uid==obj.get(OUTLINE_ID)
+                new_id=uuid.uuid4().hex
+                helper=original.copy()
+                helper.data=original.data.copy()
+                _joint_helper_collection(scene).objects.link(helper)
+                helper.parent=obj
+                helper.matrix_parent_inverse=original.matrix_parent_inverse.copy()
+                helper.matrix_basis=original.matrix_basis.copy()
+                helper[JOINT_ID_TAG]=new_id
+                helper[JOINT_TARGET_TAG]=obj.name
+                helper["ff_bound"]=_bound_state(helper)
+                if outline:
+                    helper[OUTLINE_ID]=new_id
+                obj[OUTLINE_ID if outline else "ff_hole_id"]=new_id
+                mod.name=mod.name.replace(uid[:8],new_id[:8],1)
+                mod.object=helper
+                try:
+                    helper.hide_set(True)
+                except RuntimeError:
+                    pass
+            else:
+                copies.setdefault(uid,{}).setdefault(owner,set()).add(obj)
+                obj.modifiers.remove(mod)
+            if obj.get(PART_CODE) and obj.get(PART_CODE)==owner.get(PART_CODE):
+                del obj[PART_CODE]
+    if not changed:
+        return
+    context.view_layer.update()
+    for r in list(scene.flatfab_joints):
+        group=copies.get(r.joint_id)
+        if not group:
+            continue
+        left,right=_ends(r)
+        if len(group.get(left,()))!=1 or len(group.get(right,()))!=1:
+            continue
+        a,b=next(iter(group[left])),next(iter(group[right]))
+        if a==b or not r.joint_state or not _joint_matches(r,a,b,scene):
+            continue
+        try:
+            _upsert(context,a,b,r.joint_type,r.params_json)
+        except RuntimeError as exc:
+            scene.flatfab_last_result=f"副本已独立，连接需重新生成。{exc}"
+    context.view_layer.update()
+    for obj in changed:
+        if obj.get(OUTLINE_RADIUS) and not _outline_ready(obj,scene):
+            try:
+                _set_outline(scene,obj,obj[OUTLINE_RADIUS])
+            except RuntimeError as exc:
+                scene.flatfab_last_result=f"{obj.name} 请检查圆角后同步工程。{exc}"
+
+
+
 def _sync_selection(context):
     global _last_selection
     scene = context.scene
@@ -4809,6 +4981,7 @@ def _sync_selection(context):
     if key == _last_selection:
         return
     _last_selection = key
+    _separate_copies(context,plates)
     matches = _pair_records(scene, {obj.name for obj in plates})
     if matches:
         current = scene.flatfab_settings.joint_type
@@ -5680,6 +5853,7 @@ class FLATFAB_OT_flatten_selected(Operator):
                 source_objects.append(obj)
         try:
             context.view_layer.update()
+            _separate_copies(context,source_objects)
             if settings.include_accessories and not (self.refresh or selected_flat or self.sync_all):
                 selected = set(source_objects)
                 for r in scene.flatfab_joints:
@@ -6316,6 +6490,7 @@ class FLATFAB_OT_sync_project(Operator):
         step = "检查源板件"
         try:
             context.view_layer.update()
+            _separate_copies(context,scene.objects)
             sources = [_source(o) for o in flats]
             if any(not obj or obj.name not in scene.objects for obj in sources):
                 raise RuntimeError("排版含缺失的源板件，请检查连接和排版")
@@ -6757,6 +6932,7 @@ class FLATFAB_PT_main(Panel):
         flats=generated_objects(collection) if collection else []
         addon = context.preferences.addons.get(ADDON_ID)
         single = getattr(addon.preferences, "interface_mode", "TABS") == "SINGLE" if addon else False
+        layout.operator("flatfab.initialize",text="初始化场景 · 10 cm 方板",icon="ADD")
         if not single:
             tabs=layout.row(align=True)
             tabs.scale_y=1.18
@@ -6778,6 +6954,8 @@ class FLATFAB_PT_main(Panel):
             self.draw_layout(context,settings,flats)
         if single or settings.workflow=="OUTPUT":
             self.draw_output(context,settings,flats)
+        if single or settings.workflow=="JOINTS":
+            self.draw_records(context,settings,selected)
         if single or settings.workflow=="PARTS":
             self.draw_material_tools(settings)
         if scene.flatfab_last_result:
@@ -6799,6 +6977,18 @@ class FLATFAB_PT_main(Panel):
             row.prop(settings,"solidify_thickness_mm",text="板厚")
             row.prop(settings,"solidify_offset",text="偏移")
             box.operator("flatfab.apply_solidify",text="应用实体化",icon="MOD_SOLIDIFY")
+        box=_section(layout,"corners","倒角与轮廓圆角","MOD_BEVEL",True)
+        if box is not None:
+            row=box.row(align=True)
+            row.prop(settings,"bevel_mm",text="厚度倒角")
+            row.operator("flatfab.bevel",text="移除倒角" if settings.bevel_mm == 0 else "更新倒角")
+            box.separator(factor=.5)
+            _duo(box,settings,"outline_radius_mm","outline_scope","平面半径","")
+            _duo(box,settings,"outline_contacts","outline_margin","避让接触边","保护")
+            row=box.row(align=True)
+            row.operator("flatfab.outline",text="更新轮廓圆角").remove=False
+            row.operator("flatfab.outline",text="",icon="X").remove=True
+
         box=_section(layout,"holes","孔组与螺母槽","MESH_CIRCLE")
         if box is not None:
             row = box.row(align=True)
@@ -6834,17 +7024,6 @@ class FLATFAB_PT_main(Panel):
                 box.prop(settings,"hole_angle")
             box.operator("flatfab.holes",text="生成 / 更新孔组").action="APPLY"
 
-        box=_section(layout,"corners","倒角与轮廓圆角","MOD_BEVEL",True)
-        if box is not None:
-            row=box.row(align=True)
-            row.prop(settings,"bevel_mm",text="厚度倒角")
-            row.operator("flatfab.bevel",text="移除倒角" if settings.bevel_mm == 0 else "更新倒角")
-            box.separator(factor=.5)
-            _duo(box,settings,"outline_radius_mm","outline_scope","平面半径","")
-            _duo(box,settings,"outline_contacts","outline_margin","避让接触边","保护")
-            row=box.row(align=True)
-            row.operator("flatfab.outline",text="更新轮廓圆角").remove=False
-            row.operator("flatfab.outline",text="",icon="X").remove=True
 
     def draw_material_tools(self,settings):
         layout=self.layout
@@ -7056,7 +7235,7 @@ class FLATFAB_PT_main(Panel):
                 box.prop(settings, "joint_detect_tolerance_mm")
                 box.prop(settings, "joint_angle_tolerance_deg")
 
-        box=_section(layout,"assembly","装配检查","VIEWZOOM",True)
+        box=_section(layout,"assembly","装配检查","VIEWZOOM")
         if box is not None:
             row=box.row(align=True)
             row.prop(settings,"travel_check",text="抽出距离")
@@ -7072,6 +7251,9 @@ class FLATFAB_PT_main(Panel):
                 nav.operator("flatfab.find_issue",text=f"{idx+1}/{len(issues)} {issues[idx][2]}").delta=0
                 nav.operator("flatfab.find_issue",text="",icon="TRIA_RIGHT").delta=1
 
+    def draw_records(self,context,settings,selected):
+        layout=self.layout
+        scene=context.scene
         if not scene.flatfab_joints:
             return
         box=_section(layout,"records","连接记录","LINKED",note=str(len(scene.flatfab_joints)))
@@ -7193,6 +7375,20 @@ class FLATFAB_PT_main(Panel):
             if settings.use_kerf:
                 box.prop(settings,"stock_kerf",text="读取各板材料切缝")
                 box.label(text="加工软件中请关闭重复补偿",icon="INFO")
+        box=_section(layout,"checks","检查与导出","EXPORT",True)
+        if box is not None:
+            _duo(box,settings,"min_hole","min_web","最小孔宽","最窄留料")
+            row=box.row(align=True)
+            row.operator("flatfab.preflight",text="检查刀线",icon="CHECKMARK")
+            row.operator("flatfab.update_uv",text="更新 UV",icon="UV_DATA")
+            row=box.row(align=True)
+            row.operator("flatfab.bom",text="BOM 清单")
+            row.prop(settings,"bill_group",text="合并同件")
+            row=box.row(align=True)
+            row.scale_y=1.12
+            row.operator("flatfab.export_layout",text=("总览 " if _multi(settings) else "导出 ")+settings.export_format,icon="EXPORT")
+            if settings.use_sheet_size:
+                row.operator("flatfab.batch_export",text="分张 ZIP",icon="PACKAGE")
         box=_section(layout,"labels","编号与雕刻","SORTALPHA")
         if box is not None:
             row = box.row(align=True)
@@ -7247,23 +7443,10 @@ class FLATFAB_PT_main(Panel):
                         row.operator("flatfab.line",text="",icon="X").action="REMOVE"
             box.prop(settings,"export_line_width_mm")
 
-        box=_section(layout,"checks","检查与导出","EXPORT",True)
-        if box is not None:
-            _duo(box,settings,"min_hole","min_web","最小孔宽","最窄留料")
-            row=box.row(align=True)
-            row.operator("flatfab.preflight",text="检查刀线",icon="CHECKMARK")
-            row.operator("flatfab.update_uv",text="更新 UV",icon="UV_DATA")
-            row=box.row(align=True)
-            row.operator("flatfab.bom",text="BOM 清单")
-            row.prop(settings,"bill_group",text="合并同件")
-            row=box.row(align=True)
-            row.scale_y=1.12
-            row.operator("flatfab.export_layout",text=("总览 " if _multi(settings) else "导出 ")+settings.export_format,icon="EXPORT")
-            if settings.use_sheet_size:
-                row.operator("flatfab.batch_export",text="分张 ZIP",icon="PACKAGE")
 
 
 classes = (
+    FLATFAB_OT_initialize,
     FLATFAB_OT_set_scene_unit,
     FLATFAB_OT_holes,
     FLATFAB_OT_outline,

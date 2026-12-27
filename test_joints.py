@@ -402,3 +402,82 @@ probe = plate('Probe', (10, 10, 3), (0, 0, 1))
 assert abs(m._interferences(bpy.context, [a, probe])[0][2] - 50) < 0.001
 assert not any((x.name.startswith('FlatFab_Check') for x in bpy.data.objects))
 print('COMBINED PASS')
+
+s=bpy.data.scenes.new('Init')
+bpy.context.window.scene=s
+for _ in range(2):
+    assert f.initialize()=={'FINISHED'}
+    bpy.context.view_layer.update()
+    assert s.unit_settings.length_unit=='CENTIMETERS'
+    assert all(abs(m.bu_to_mm(s,v)-d)<.001 for v,d in zip(bpy.context.object.dimensions,(100,100,3)))
+assert len(s.objects)==2 and not m._interferences(bpy.context,list(s.objects))
+print('INIT PASS')
+p=s.flatfab_settings
+p.hole_x=17
+p.hole_y=17
+assert f.holes()=={'FINISHED'}
+assert f.outline()=={'FINISHED'}
+a=bpy.context.object
+bpy.ops.object.duplicate(linked=False)
+c=bpy.context.object
+c.location.x+=20
+bpy.context.view_layer.update()
+m._sync_selection(bpy.context)
+for key in ('ff_hole_id',m.OUTLINE_ID):
+ assert c[key]!=a[key]
+assert m._holes_ready(s,c) and m._outline_ready(c,s)
+assert f.holes(action='DELETE')=={'FINISHED'}
+assert m._holes_ready(s,a)
+print('FEATURE COPY PASS')
+for i,j in [(-1,1),(-1,-1),(1,1),(1,-1),(0,0),(-1,0)]:
+ s=bpy.data.scenes.new('H')
+ bpy.context.window.scene=s
+ p=s.flatfab_settings
+ s.unit_settings.scale_length=.01
+ p.joint_type='H_CLASP'
+ p.output_collection=s.name+"Layout"
+ p.export_page_mode='CONTENT'
+ a=panel('A',[(-5,0,0),(5,0,0),(5,6,0),(-5,6,0)])
+ b=panel('B',[(-5,0,0),(5,0,0),(5,0,6),(-5,0,6)])
+ for o,offset in [(a,i),(b,j)]:
+  o.modifiers[0].offset=offset
+  o.modifiers[0].thickness=.3
+  o.select_set(True)
+ bpy.context.view_layer.objects.active=a
+ if j==0:
+  b.modifiers[0].thickness=.5
+ assert f.create_joint()=={'FINISHED'}
+ assert not m._interferences(bpy.context,[a,b]),(i,j)
+ p.joint_h_reverse=True
+ p.joint_h_count=1
+ assert f.create_joint()=={'FINISHED'}
+ assert len(s.flatfab_joints)==1
+ assert not m._interferences(bpy.context,[a,b]),(i,j)
+ assert f.flatten_selected()=={'FINISHED'}
+ loops=[len(m.edge_chains_from_mesh(o,s)) for o in m.generated_objects(bpy.data.collections[p.output_collection])]
+ assert loops==[1,1],(i,j,loops)
+print('H OFFSETS PASS')
+for linked in (False,True):
+ bpy.ops.object.select_all(action="DESELECT")
+ a.select_set(True)
+ bpy.context.view_layer.objects.active=a
+ bpy.ops.object.duplicate(linked=linked)
+ c=bpy.context.object
+ m._sync_selection(bpy.context)
+ assert len(c.modifiers)==1 and (c.data==a.data)==linked
+bpy.ops.object.select_all(action="DESELECT")
+for o in (a,b): o.select_set(True)
+bpy.context.view_layer.objects.active=a
+bpy.ops.object.duplicate(linked=False)
+pair=bpy.context.selected_objects
+for o in pair: o.location.x+=20
+bpy.context.view_layer.update()
+m._sync_selection(bpy.context)
+assert len(s.flatfab_joints)==2
+assert set(m._ends(s.flatfab_joints[1]))==set(pair)
+def operands():
+ return [x.object.as_pointer() for o in pair for x in o.modifiers if x.type=='BOOLEAN']
+before=operands()
+assert f.regenerate_joint(joint_id=s.flatfab_joints[0].joint_id)=={'FINISHED'}
+assert before and before==operands()
+print('COPY PASS')

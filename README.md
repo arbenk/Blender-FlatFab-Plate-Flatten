@@ -4,7 +4,15 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v3.0.3**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v3.0.4**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+
+### 快速开始
+
+- 在物体模式点击顶部的 **初始化场景**，切换到厘米显示，添加 10 × 10 cm、厚 3 mm 的板件。已有模型和场景比例会保留，重复点击会新增板件。
+- 分页和单页布局都默认展开建板、倒角、连接、展平、排版和导出。孔组、材料库、公差试片和连接记录等按需展开。
+- Shift+D 单独复制一块板时保留独立孔组和轮廓圆角，解除原配对。两块一起复制并保持相对位置时可建立独立连接。Alt+D 仍共享 Blender 基础网格。
+- 旧工程的 H 扣插请先同步工程。新算法按两块板的实际厚度与实体化方向裁去交叠处，再生成扣舌。
+
 
 ## v3.0.2 更新
 

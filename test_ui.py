@@ -12,6 +12,7 @@ sections=set()
 order=[]
 orig_section=m._section
 def section(layout,key,title,icon,opened=False,note=""):
+ assert opened == (key in {"base","corners","joint","sheet","flatten","pack","format","checks"}),key
  body=orig_section(layout,key,title,icon,True,note)
  if body is not None:
   sections.add(key)
@@ -132,7 +133,7 @@ def steps():
  p.bevel_mm=0
  prefs.interface_mode="SINGLE"
  yield
- assert order.index("base")<order.index("holes")<order.index("corners")<order.index("checks")<order.index("stock")<order.index("gauge")
+ assert order.index("base")<order.index("corners")<order.index("holes")<order.index("checks")<order.index("stock")<order.index("gauge")
  assert sections==expected,(sections,expected)
  sections.clear()
  prefs.interface_mode="TABS"
