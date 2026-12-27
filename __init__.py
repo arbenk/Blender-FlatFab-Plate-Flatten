@@ -23,7 +23,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 # Constants / tags / units
 # -----------------------------------------------------------------------------
 
-ADDON_VERSION = (3, 0, 9)
+ADDON_VERSION = (3, 0, 10)
 GENERATED_TAG = "flatfab_generated"
 SOURCE_TAG = "flatfab_source_object"
 WIDTH_TAG = "flatfab_width_mm"
@@ -7078,8 +7078,8 @@ class FLATFAB_Preferences(bpy.types.AddonPreferences):
     interface_mode: EnumProperty(
         name="界面布局",
         items=(
-            ("TABS", "四页工作流", "通过板件、装配、排版、输出四个标签切换"),
-            ("SINGLE", "单页工作流", "在同一个侧栏中连续显示全部功能，可逐组折叠"),
+            ("SINGLE", "单页工作流", "在同一个侧栏中连续显示全部功能，可逐组折叠", 1),
+            ("TABS", "多页工作流", "通过板件、装配、排版、输出四个标签切换", 0),
         ),
         default="TABS", update=_redraw_workflow,
     )
@@ -7096,6 +7096,11 @@ class FLATFAB_PT_main(Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "制造"
+
+    def draw_header(self, context):
+        addon = context.preferences.addons.get(ADDON_ID)
+        if addon and addon.preferences:
+            self.layout.prop(addon.preferences, "interface_mode", text="", icon="PREFERENCES", icon_only=True)
 
     def draw(self, context):
         layout=self.layout

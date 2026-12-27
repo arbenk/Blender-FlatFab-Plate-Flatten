@@ -44,6 +44,7 @@ addon=bpy.context.preferences.addons.new()
 addon.module=m.ADDON_ID
 prefs=addon.preferences
 assert prefs.interface_mode=="TABS"
+assert [(i.identifier,i.value) for i in prefs.bl_rna.properties["interface_mode"].enum_items]==[("SINGLE",1),("TABS",0)]
 s=bpy.context.scene
 p=s.flatfab_settings
 assert p.solidify_thickness_mm==3 and p.joint_tolerance_mm==1.5 and p.joint_tolerance_width_only

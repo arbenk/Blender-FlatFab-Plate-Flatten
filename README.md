@@ -4,7 +4,7 @@
 
 **[下载安装包](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases/latest/download/flatfab_plate_flatten.zip)**　·　[发行说明](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/releases)　·　[反馈问题](https://github.com/arbenk/Blender-FlatFab-Plate-Flatten/issues)
 
-**v3.0.9**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
+**v3.0.10**　｜　最低 Blender 4.2　｜　实测 Blender 5.2.0 LTS　｜　[GPL-3.0-or-later](LICENSE.txt)
 
 [查看四种新增连接图解](#四种新增连接图解)
 
@@ -45,13 +45,15 @@
 
 ## 两种侧栏布局
 
-在 **编辑 → 偏好设置 → 插件** 中搜索 **FlatFab**，展开插件，在 **界面布局** 中选择工作流。选择后立即生效，适用于所有工程。切换布局会保留当前参数，切回四页时会回到之前的标签。
+点击「制造」侧栏中 **FlatFab 标题左侧的齿轮**，选择「单页工作流」或「多页工作流」。切换立即生效，保留当前参数和上次使用的标签。这里与「编辑 → 偏好设置 → 插件 → FlatFab → 界面布局」共用同一设置，适用于所有工程。
 
-### 四页工作流（默认）
+![标题齿轮展开后可在单页和多页工作流之间切换](docs/images/workflow-menu.png)
+
+### 多页工作流（默认）
 
 点击顶部的「板件」「装配」「排版」「输出」切换任务。下图选中了「装配」，可以直接修改边插参数、更新连接并检查干涉。
 
-![四页工作流，制造侧栏顶部有四个标签，当前显示装配页](docs/images/flatfab.png)
+![多页工作流，制造侧栏顶部有四个标签，当前显示装配页](docs/images/flatfab.png)
 
 ### 单页工作流
 
